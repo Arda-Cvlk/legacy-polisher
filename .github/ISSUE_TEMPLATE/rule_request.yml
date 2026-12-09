@@ -1,0 +1,50 @@
+name: Detection rule request
+description: Suggest a C or C++ API that Legacy Polisher should flag.
+title: "[rule] "
+labels: ["rule"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Rules should be high signal. A function worth flagging is one where a
+        safer replacement exists and reviewing the call site is genuinely useful.
+
+  - type: input
+    id: api
+    attributes:
+      label: API or function
+      placeholder: e.g. vsprintf
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it risky?
+      description: One or two sentences, plus a CWE reference if you know one.
+    validations:
+      required: true
+
+  - type: input
+    id: replacement
+    attributes:
+      label: Suggested replacement
+      placeholder: e.g. vsnprintf with a size argument
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Suggested severity
+      options:
+        - critical
+        - high
+        - medium
+        - low
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example call site
+      render: c

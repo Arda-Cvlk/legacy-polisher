@@ -1,0 +1,10 @@
+/target/
+/legacy-shim/
+/.lp-cache/
+/report.json
+/report.md
+*.o
+*.a
+*.obj
+*.exe
+*.lp.bak

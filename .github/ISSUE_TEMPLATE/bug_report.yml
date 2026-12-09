@@ -1,0 +1,63 @@
+name: Bug report
+description: Something crashed, hung, or produced a wrong result.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please do not paste proprietary source code.
+        A small, self-contained reproduction is far more useful than a large file.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: The observed behaviour and the exact command you ran.
+      placeholder: |
+        legacy-polisher scan src --format json
+        # panicked with ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: The smallest input file and command that triggers the problem.
+      render: shell
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `legacy-polisher --version`.
+      placeholder: legacy-polisher 0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Extra output
+      description: Relevant report output or error messages. Secrets and paths can be redacted.
+      render: shell

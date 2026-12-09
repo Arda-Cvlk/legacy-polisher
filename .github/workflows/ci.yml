@@ -1,0 +1,52 @@
+name: Cross-platform tests
+
+"on":
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+
+      - name: Run the test suite
+        run: cargo test --all-targets
+
+      - name: Smoke-test the CLI
+        run: cargo run --quiet -- scan examples/vulnerable --fail-on none --quiet
+
+      - name: Generate a compatibility shim
+        run: cargo run --quiet -- scan examples/vulnerable --shim-dir build/shim --fail-on none --quiet
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile the generated shim (Unix)
+        if: runner.os != 'Windows'
+        run: cc -std=c11 -Wall -Wextra -Werror -c build/shim/lp_shim.c -o build/shim/lp_shim.o
+
+      - name: Compile the generated shim (Windows)
+        if: runner.os == 'Windows'
+        run: cl /nologo /W4 /std:c11 /c build\shim\lp_shim.c /Fo:build\shim\lp_shim.obj

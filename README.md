@@ -1,0 +1,427 @@
+# Legacy Polisher
+
+Legacy Polisher is a Rust CLI for auditing legacy C and C++ projects. It uses
+tree-sitter to find unsafe API calls, reports a severity and CWE reference for
+each finding, suggests modern replacements, and can generate a small checked
+compatibility shim for old software running on modern systems.
+
+The tool is intentionally conservative: it reports risky call sites for review
+instead of rewriting source files automatically.
+
+## Status
+
+Early development (alpha). The CLI works and is tested on Linux, macOS, and
+Windows, but the rule set, configuration keys, and output formats may change
+before 1.0. Treat findings as review prompts, not as proof of a vulnerability,
+and do not use the tool as a replacement for a compiler, sanitizers, or a full
+security audit.
+
+The tool has no telemetry and makes no network requests. Source code never leaves
+your machine.
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md).
+
+## Features
+
+- Runs on Linux, macOS, and Windows with the native Rust toolchain.
+- Recursive C/C++ source discovery with `walkdir`.
+- Tree-sitter parsing for C and C++.
+- Detection of 34 legacy APIs, including `strcpy`, `strcat`, `sprintf`, `gets`,
+  `strncpy`, `memcpy`, `scanf`, `atoi`, `system`, and `popen`.
+- Severity levels: critical, high, medium, and low.
+- CWE references and concrete replacement suggestions.
+- Text, JSON, and Markdown reports.
+- Baselines so existing findings do not block CI, plus inline
+  `lp-ignore` comments for individual call sites.
+- Optional `.legacy-polisher.toml` configuration for rule severity, disabled
+  rules, and path excludes.
+- Optional generated shim with checked wrappers and portable compatibility
+  helpers for `strlcpy`, `strlcat`, `asprintf`, `vasprintf`, `getline`, `index`,
+  `rindex`, `bcopy`, `bzero`, and `bcmp`.
+- CI-friendly exit codes and severity thresholds.
+
+## Requirements
+
+- Rust 1.90 or newer.
+- A C/C++ build toolchain for the tree-sitter grammars.
+
+Platform notes:
+
+- **Linux:** GCC or Clang plus `make`.
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+- **Windows:** the Rust MSVC toolchain and Visual Studio Build Tools with the
+  "Desktop development with C++" workload.
+
+Linux install commands:
+
+```sh
+# Fedora/RHEL
+sudo dnf install gcc gcc-c++ make
+
+# Debian/Ubuntu
+sudo apt install build-essential
+```
+
+macOS:
+
+```sh
+xcode-select --install
+```
+
+Windows:
+
+```powershell
+rustup default stable-msvc
+```
+
+Then install the Visual Studio Build Tools C++ workload from the official
+Microsoft installer.
+
+Cargo downloads and builds all Rust dependencies. The tree-sitter CLI is not
+required because the C/C++ grammars ship with pre-generated parsers.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+Cargo writes a platform-native executable into `target/release/`. On Windows,
+the executable has the `.exe` suffix. This project does not create an installer
+or a disk image; it only builds the Cargo binary.
+
+The GitHub Actions workflow in `.github/workflows/ci.yml` runs the test suite, a
+CLI smoke test, and a shim-compilation check on Ubuntu, macOS, and Windows. It
+does not upload release artifacts.
+
+## Usage
+
+Scan the current directory:
+
+```sh
+cargo run -- scan .
+```
+
+Scan a specific project and write a JSON report:
+
+```sh
+cargo run -- scan /path/to/project --format json --output report.json
+```
+
+Show only high and critical findings:
+
+```sh
+cargo run -- scan . --min-severity high
+```
+
+Fail CI only on critical findings:
+
+```sh
+cargo run -- scan . --fail-on critical
+```
+
+Generate a compatibility shim in `legacy-shim/`:
+
+```sh
+cargo run -- scan . --shim
+```
+
+Choose a different shim directory:
+
+```sh
+cargo run -- scan . --shim-dir build/compat
+```
+
+List the built-in rules:
+
+```sh
+cargo run -- rules
+cargo run -- rules --format json
+```
+
+Disable colors explicitly:
+
+```sh
+cargo run -- scan . --color never
+```
+
+`NO_COLOR=1` is also respected when `--color auto` is used.
+
+## Working with a legacy codebase
+
+### Accept the current findings with a baseline
+
+Record everything that is already known, then fail CI only for new findings:
+
+```sh
+legacy-polisher scan . --write-baseline .legacy-polisher-baseline.json --fail-on none
+legacy-polisher scan . --baseline .legacy-polisher-baseline.json
+```
+
+Baseline entries are keyed by path, rule id, and whitespace-insensitive call
+text, so they survive line shifts and formatting changes. Commit the baseline
+file and refresh it when the accepted debt changes.
+
+### Silence individual findings
+
+```c
+// lp-ignore-next-line unsafe-strcpy
+strcpy(dst, src);
+
+strcpy(dst, src); // lp-ignore-line
+
+/* lp-ignore-file */
+```
+
+The optional argument accepts a rule id (`unsafe-strcpy`) or a function name
+(`strcpy`). Directives are only recognized inside comments. The report shows
+how many findings were suppressed by inline directives, configuration, or a
+baseline.
+
+### Configure the project
+
+Create `.legacy-polisher.toml` next to the scan root (or pass `--config FILE`):
+
+```toml
+min_severity = "low"
+fail_on = "high"
+exclude = ["vendor/*", "third_party/*"]
+
+[rules]
+disable = ["weak-rand"]
+
+[rules.severity]
+"unsafe-memcpy" = "medium"
+```
+
+Command-line flags override the configuration file. Unknown rule ids are
+rejected so a typo cannot silently disable a check.
+
+## Example
+
+The repository contains a small vulnerable fixture:
+
+```sh
+cargo run -- scan examples/vulnerable --color never
+```
+
+A trimmed output looks like this:
+
+```text
+examples/vulnerable/demo.c
+    17:5    CRITICAL  gets  CWE-242
+        gets() cannot bound the input size and was removed from C11/C++14.
+        > gets(name);
+        Fix: Read with fgets(buffer, sizeof buffer, stdin) and strip the trailing newline.
+        Shim: lp_gets()
+
+    19:5    CRITICAL  strcpy  CWE-120
+        Unbounded string copy can overflow the destination buffer.
+        > strcpy(message, "Hello, ");
+        Fix: Use snprintf(dst, sizeof dst, "%s", src) or the checked lp_strcpy() shim.
+        Shim: lp_strcpy()
+```
+
+## Commands
+
+Legacy Polisher intentionally has only two commands:
+
+| Command | Purpose |
+| --- | --- |
+| `scan` | Discover files, analyze unsafe APIs, render a report, and optionally generate a shim. |
+| `rules` | Print the built-in rule database. |
+
+### `scan`
+
+```text
+legacy-polisher scan [PATH] [OPTIONS]
+```
+
+`PATH` defaults to the current directory. The options are grouped by purpose.
+
+#### Report options
+
+| Option | Description |
+| --- | --- |
+| `--config FILE` | Load settings from `FILE` instead of discovering `.legacy-polisher.toml`. |
+| `--format text\|json\|markdown` | Report format. Default: `text`. |
+| `--output FILE` | Write the report to a file instead of stdout. |
+| `--min-severity low\|medium\|high\|critical` | Hide lower-severity findings. Default: `low` (or config). |
+| `--fail-on none\|low\|medium\|high\|critical` | Exit with status 1 at or above this severity. Default: `high` (or config). |
+| `--quiet` | Suppress progress messages on stderr. |
+
+#### Baseline options
+
+| Option | Description |
+| --- | --- |
+| `--baseline FILE` | Hide findings already recorded in `FILE`. |
+| `--write-baseline FILE` | Write the current findings to `FILE` as a new baseline. |
+
+#### Shim options
+
+| Option | Description |
+| --- | --- |
+| `--shim` | Generate a shim in `legacy-shim/`. |
+| `--shim-dir DIR` | Generate a shim in `DIR`; implies `--shim`. |
+| `--prefix PREFIX` | Symbol prefix for generated functions. Default: `lp`. |
+| `--no-compat` | Omit legacy compatibility helpers. |
+| `--force` | Overwrite existing shim files. |
+| `--dry-run` | Print planned shim files without writing them. Requires `--shim` or `--shim-dir`. |
+
+#### Discovery options (advanced)
+
+| Option | Description |
+| --- | --- |
+| `--extensions EXT,...` | Source extensions to include. Defaults to common C/C++ extensions. |
+| `--exclude NAME,...` | File or directory names to skip. A trailing `*` is a prefix match. |
+| `--no-default-excludes` | Do not skip `target`, `.git`, `build`, and similar directories. |
+| `--include-hidden` | Include hidden files and directories. |
+| `--follow-links` | Follow symbolic links. |
+| `--max-file-size BYTES` | Skip larger files. Default: 2 MiB. |
+| `--max-depth N` | Limit directory traversal depth. |
+
+`--min-severity` controls which findings appear in the report. `--fail-on`
+controls the process exit status and always considers the full finding set.
+
+### Shim generation
+
+`scan --shim` writes three files into the selected directory:
+
+- `<prefix>_shim.h`: checked wrappers and optional compatibility declarations.
+- `<prefix>_shim.c`: implementation of the wrappers.
+- `README.md`: build and usage notes.
+
+Example:
+
+```sh
+cargo run -- scan examples/vulnerable --shim --fail-on none
+```
+
+### `rules`
+
+```text
+legacy-polisher rules [--format text|json]
+```
+
+Prints the rule database, including severity, replacement API, CWE reference,
+and optional shim wrapper.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Scan completed and no finding met the `--fail-on` threshold. |
+| `1` | At least one finding met the `--fail-on` threshold. |
+| `2` | Invalid arguments, unreadable path, or another runtime error. |
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `src/main.rs` | CLI definition, command orchestration, exit codes, and output. |
+| `src/scanner.rs` | Source discovery, extension filtering, and ignore rules. |
+| `src/analyzer.rs` | Tree-sitter parsing, call-site matching, rule database, and report model. |
+| `src/config.rs` | `.legacy-polisher.toml` parsing and rule/path configuration. |
+| `src/baseline.rs` | Baseline fingerprints and suppression of accepted findings. |
+| `src/shim_generator.rs` | Checked wrappers and compatibility shim generation. |
+| `src/reporter.rs` | Text, JSON, and Markdown rendering. |
+
+## Shim design
+
+The generated shim provides two layers:
+
+1. **Checked wrappers** such as `lp_strcpy`, `lp_strcat`, `lp_sprintf`,
+   `lp_vsprintf`, `lp_strncpy`, `lp_gets`, and `lp_memcpy`. These take an
+   explicit destination size and report truncation or invalid arguments.
+2. **Compatibility helpers** for APIs that are missing or inconsistent on some
+   modern systems. These are opt-in through `<PREFIX>_ENABLE_COMPAT_MACROS`.
+
+Example:
+
+```c
+#define LP_ENABLE_COMPAT_MACROS 1
+#include "lp_shim.h"
+
+char buffer[64];
+if (lp_strcpy(buffer, sizeof buffer, input) != 0) {
+    /* Handle truncation. */
+}
+```
+
+Compile the shim with the rest of the project on Linux or macOS:
+
+```sh
+cc -std=c11 -Wall -Wextra -c legacy-shim/lp_shim.c
+cc -std=c11 -Wall -Wextra app.c legacy-shim/lp_shim.o -o app
+```
+
+On Windows, use MSVC 2019 16.8 or newer:
+
+```bat
+cl /nologo /W4 /std:c11 /c legacy-shim\lp_shim.c
+cl /nologo /W4 /std:c11 app.c legacy-shim\lp_shim.obj
+```
+
+The generated shim is standard C11 and avoids POSIX-only types. In particular,
+the `getline` fallback returns `ptrdiff_t` instead of `ssize_t`, so the same
+header and source build with GCC, Clang, and MSVC.
+
+The shim does not make unchecked code safe automatically. Replace unsafe call
+sites with the checked wrappers or with standard alternatives such as
+`snprintf`, `fgets`, and `strtol`.
+
+## Detection rules
+
+The rule database lives in `src/analyzer.rs`. Each rule contains:
+
+- A stable rule ID.
+- The function name to match.
+- A severity and CWE reference.
+- A human-readable explanation.
+- A suggested replacement.
+- An optional shim wrapper.
+
+The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
+`strcpy` all match the same rule.
+
+## Limitations
+
+- The analyzer performs syntax-level matching, not full data-flow analysis.
+  A reported `memcpy` may be safe in context; the finding is a review prompt.
+- `.h` files are parsed as C by default. A lightweight content heuristic switches
+  to the C++ grammar when it sees common C++ constructs such as `class`,
+  `namespace`, or `std::`.
+- Source files are parsed as UTF-8. A UTF-8 BOM is accepted; UTF-16 files are
+  reported and skipped.
+- Parsing is sequential. Parallel file analysis is a natural next step.
+- The compatibility helpers recreate POSIX-style APIs such as `strlcpy`,
+  `asprintf`, and `getline` on platforms where they are missing. The generated
+  code itself is portable C11.
+- Macro-generated call sites and function-pointer calls may not be detected.
+- The tool does not modify source files. It reports and generates a separate
+  shim.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The example fixture under `examples/vulnerable` is intentionally unsafe and is
+used for manual verification.
+
+## License
+
+Licensed under the Mozilla Public License 2.0 (MPL-2.0). See [LICENSE](LICENSE)
+for the full text.
+
+MPL 2.0 is a file-level copyleft license: this project can be combined with
+code under other licenses, including proprietary code, but modifications to
+MPL-covered files must remain under MPL 2.0.
+
+Files generated by the tool, including the compatibility shim and the reports,
+belong to the project they are generated for. They are not covered by the
+Legacy Polisher license.
