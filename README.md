@@ -1,5 +1,7 @@
 # Legacy Polisher
 
+[![Cross-platform tests](https://github.com/Arda-Cvlk/legacy-polisher/actions/workflows/ci.yml/badge.svg)](https://github.com/Arda-Cvlk/legacy-polisher/actions/workflows/ci.yml)
+
 Legacy Polisher is a Rust CLI for auditing legacy C and C++ projects. It uses
 tree-sitter to find unsafe API calls, reports a severity and CWE reference for
 each finding, suggests modern replacements, and can generate a small checked
