@@ -36,6 +36,7 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Text, JSON, Markdown, and SARIF 2.1.0 reports.
 - Baselines so existing findings do not block CI, plus inline
   `lp-ignore` comments for individual call sites.
+- `--diff REV` to report only findings on lines changed since a Git revision.
 - Optional `.legacy-polisher.toml` configuration for rule severity, disabled
   rules, and path excludes.
 - Optional generated shim with checked wrappers and portable compatibility
@@ -129,6 +130,12 @@ Fail CI only on critical findings:
 cargo run -- scan . --fail-on critical
 ```
 
+Report only findings on lines changed since a branch:
+
+```sh
+cargo run -- scan . --diff origin/main
+```
+
 Generate a compatibility shim in `legacy-shim/`:
 
 ```sh
@@ -205,6 +212,25 @@ disable = ["weak-rand"]
 
 Command-line flags override the configuration file. Unknown rule ids are
 rejected so a typo cannot silently disable a check.
+
+### Pull request mode
+
+`--diff REV` keeps only findings that overlap lines changed since `REV`, so a
+pull request is judged on the code it introduces instead of the repository's
+existing debt:
+
+```sh
+legacy-polisher scan . --diff origin/main --fail-on high
+```
+
+The filter reads `git diff --unified=0`, so it requires Git and a checkout that
+contains the base revision. Files that are not tracked yet count as fully
+changed. Findings outside the repository are ignored.
+
+`--diff` composes with a baseline: the baseline removes accepted debt, and the
+diff filter then narrows the rest to changed lines. For pull requests, `--diff`
+is usually stronger on its own because it also hides new findings in code the
+pull request did not touch.
 
 ### GitHub code scanning
 
@@ -290,6 +316,7 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--output FILE` | Write the report to a file instead of stdout. |
 | `--min-severity low\|medium\|high\|critical` | Hide lower-severity findings. Default: `low` (or config). |
 | `--fail-on none\|low\|medium\|high\|critical` | Exit with status 1 at or above this severity. Default: `high` (or config). |
+| `--diff REV` | Report only findings that overlap lines changed since `REV`. Requires Git. |
 | `--quiet` | Suppress progress messages on stderr. |
 
 #### Baseline options
@@ -367,6 +394,7 @@ and optional shim wrapper.
 | `src/baseline.rs` | Baseline fingerprints and suppression of accepted findings. |
 | `src/shim_generator.rs` | Checked wrappers and compatibility shim generation. |
 | `src/reporter.rs` | Text, JSON, and Markdown rendering. |
+| `src/gitdiff.rs` | `--diff` filtering based on `git diff` hunks. |
 | `src/sarif.rs` | SARIF 2.1.0 rendering for code-scanning integrations. |
 
 ## Shim design

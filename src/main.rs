@@ -8,6 +8,7 @@
 mod analyzer;
 mod baseline;
 mod config;
+mod gitdiff;
 mod reporter;
 mod sarif;
 mod scanner;
@@ -248,6 +249,10 @@ struct ScanArgs {
     )]
     fail_on: Option<FailOn>,
 
+    /// Only report findings on lines changed since REV (requires Git).
+    #[arg(long, value_name = "REV", help_heading = "Report options")]
+    diff: Option<String>,
+
     /// Suppress progress messages on stderr.
     #[arg(long, help_heading = "Report options")]
     quiet: bool,
@@ -388,6 +393,32 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
                 suppressed,
                 path.display()
             );
+        }
+    }
+
+    if let Some(revision) = &args.diff {
+        if !report.findings.is_empty() {
+            let paths: Vec<PathBuf> = report
+                .findings
+                .iter()
+                .map(|finding| finding.path.clone())
+                .collect();
+            let filter = gitdiff::DiffFilter::new(&args.path, revision, &paths)?;
+
+            let before = report.findings.len();
+            report
+                .findings
+                .retain(|finding| filter.includes(&finding.path, finding.line, finding.end_line));
+            let removed = before - report.findings.len();
+            analyzer::recompute_stats(&mut report);
+
+            if !args.quiet {
+                eprintln!(
+                    "{} {} finding(s) outside changed lines",
+                    "Diff filtered:".yellow().bold(),
+                    removed
+                );
+            }
         }
     }
 
