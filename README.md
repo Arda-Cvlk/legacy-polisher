@@ -33,7 +33,7 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
   `strncpy`, `memcpy`, `scanf`, `atoi`, `system`, and `popen`.
 - Severity levels: critical, high, medium, and low.
 - CWE references and concrete replacement suggestions.
-- Text, JSON, and Markdown reports.
+- Text, JSON, Markdown, and SARIF 2.1.0 reports.
 - Baselines so existing findings do not block CI, plus inline
   `lp-ignore` comments for individual call sites.
 - Optional `.legacy-polisher.toml` configuration for rule severity, disabled
@@ -94,8 +94,8 @@ the executable has the `.exe` suffix. This project does not create an installer
 or a disk image; it only builds the Cargo binary.
 
 The GitHub Actions workflow in `.github/workflows/ci.yml` runs the test suite, a
-CLI smoke test, and a shim-compilation check on Ubuntu, macOS, and Windows. It
-does not upload release artifacts.
+CLI smoke test, a SARIF report check, and a shim-compilation check on Ubuntu,
+macOS, and Windows. It does not upload release artifacts.
 
 ## Usage
 
@@ -109,6 +109,12 @@ Scan a specific project and write a JSON report:
 
 ```sh
 cargo run -- scan /path/to/project --format json --output report.json
+```
+
+Write a SARIF report for GitHub code scanning or another SARIF consumer:
+
+```sh
+cargo run -- scan . --format sarif --output legacy-polisher.sarif
 ```
 
 Show only high and critical findings:
@@ -200,6 +206,39 @@ disable = ["weak-rand"]
 Command-line flags override the configuration file. Unknown rule ids are
 rejected so a typo cannot silently disable a check.
 
+### GitHub code scanning
+
+SARIF output plugs into GitHub code scanning, which shows findings on the pull
+request that introduced them. A minimal workflow:
+
+```yaml
+name: Legacy Polisher
+on: [push, pull_request]
+permissions:
+  contents: read
+  security-events: write
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --git https://github.com/Arda-Cvlk/legacy-polisher
+      - run: legacy-polisher scan . --format sarif --output legacy-polisher.sarif --fail-on none
+      - uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: legacy-polisher.sarif
+```
+
+Results carry a stable `partialFingerprints` entry, so an unchanged finding is
+recognized across runs and is not reported as new. Rule ids map to GitHub
+severities as follows: critical and high become `error`, medium becomes
+`warning`, and low becomes `note`. Each rule also publishes a `security-severity`
+score and a CWE link.
+
+Keep `--fail-on none` when the workflow only uploads SARIF. If you also want the
+job to fail, run a second plain-text scan with your usual `--fail-on` level.
+
 ## Example
 
 The repository contains a small vulnerable fixture:
@@ -247,7 +286,7 @@ legacy-polisher scan [PATH] [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `--config FILE` | Load settings from `FILE` instead of discovering `.legacy-polisher.toml`. |
-| `--format text\|json\|markdown` | Report format. Default: `text`. |
+| `--format text\|json\|markdown\|sarif` | Report format. Default: `text`. |
 | `--output FILE` | Write the report to a file instead of stdout. |
 | `--min-severity low\|medium\|high\|critical` | Hide lower-severity findings. Default: `low` (or config). |
 | `--fail-on none\|low\|medium\|high\|critical` | Exit with status 1 at or above this severity. Default: `high` (or config). |
@@ -328,6 +367,7 @@ and optional shim wrapper.
 | `src/baseline.rs` | Baseline fingerprints and suppression of accepted findings. |
 | `src/shim_generator.rs` | Checked wrappers and compatibility shim generation. |
 | `src/reporter.rs` | Text, JSON, and Markdown rendering. |
+| `src/sarif.rs` | SARIF 2.1.0 rendering for code-scanning integrations. |
 
 ## Shim design
 

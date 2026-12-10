@@ -417,7 +417,12 @@ pub fn rule_for(function: &str) -> Option<&'static Rule> {
 pub struct Finding {
     pub path: PathBuf,
     pub line: usize,
+    /// One-based column in Unicode code points.
     pub column: usize,
+    /// One-based line where the call ends.
+    pub end_line: usize,
+    /// One-based exclusive column, in Unicode code points, where the call ends.
+    pub end_column: usize,
     pub start_byte: usize,
     pub end_byte: usize,
     pub function: String,
@@ -745,7 +750,9 @@ fn check_call(node: Node<'_>, path: &Path, source: &[u8], lines: &[&str]) -> Opt
 
     let position = node.start_position();
     let line = position.row + 1;
-    let column = position.column + 1;
+    let column = column_in_chars(source, node.start_byte()) + 1;
+    let (end_line, end_column) =
+        end_position(source, lines, node.end_byte(), node.end_position(), line);
 
     let snippet = lines
         .get(position.row)
@@ -759,6 +766,8 @@ fn check_call(node: Node<'_>, path: &Path, source: &[u8], lines: &[&str]) -> Opt
         path: path.to_path_buf(),
         line,
         column,
+        end_line,
+        end_column,
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
         function: normalized,
@@ -772,6 +781,45 @@ fn check_call(node: Node<'_>, path: &Path, source: &[u8], lines: &[&str]) -> Opt
         snippet,
         call,
     })
+}
+
+/// Zero-based column of `byte` within its line, counted in Unicode code points.
+fn column_in_chars(source: &[u8], byte: usize) -> usize {
+    let end = byte.min(source.len());
+    let line_start = source[..end]
+        .iter()
+        .rposition(|&value| value == b'\n')
+        .map_or(0, |index| index + 1);
+
+    std::str::from_utf8(&source[line_start..end])
+        .map(|text| text.chars().count())
+        .unwrap_or(end - line_start)
+}
+
+/// Compute the one-based inclusive end line and exclusive end column.
+///
+/// Tree-sitter reports an end position just after the call. When a call ends at
+/// a line boundary, the position points at column zero of the following line, so
+/// it is moved back to the end of the previous line instead.
+fn end_position(
+    source: &[u8],
+    lines: &[&str],
+    end_byte: usize,
+    position: tree_sitter::Point,
+    start_line: usize,
+) -> (usize, usize) {
+    let mut end_line = position.row + 1;
+    let mut end_column = column_in_chars(source, end_byte) + 1;
+
+    if end_line > start_line && end_column == 1 {
+        end_line -= 1;
+        end_column = lines
+            .get(end_line - 1)
+            .map(|text| text.chars().count() + 1)
+            .unwrap_or(1);
+    }
+
+    (end_line, end_column)
 }
 
 #[derive(Debug, Default)]
@@ -1052,6 +1100,8 @@ mod tests {
             path: PathBuf::from("demo.c"),
             line,
             column: 1,
+            end_line: line,
+            end_column: 1,
             start_byte: 0,
             end_byte: 0,
             function: function.to_string(),

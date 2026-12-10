@@ -36,6 +36,32 @@ jobs:
       - name: Smoke-test the CLI
         run: cargo run --quiet -- scan examples/vulnerable --fail-on none --quiet
 
+      - name: Generate a SARIF report
+        run: cargo run --quiet -- scan examples/vulnerable --format sarif --output lp.sarif --fail-on none --quiet
+
+      - name: Verify the SARIF report (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          python3 - <<'PY'
+          import json
+          with open('lp.sarif', encoding='utf-8') as handle:
+              log = json.load(handle)
+          assert log['version'] == '2.1.0'
+          assert log['runs'][0]['results'], 'expected at least one result'
+          print('SARIF results:', len(log['runs'][0]['results']))
+          PY
+
+      - name: Verify the SARIF report (Windows)
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import json
+          with open('lp.sarif', encoding='utf-8') as handle:
+              log = json.load(handle)
+          assert log['version'] == '2.1.0'
+          assert log['runs'][0]['results'], 'expected at least one result'
+          print('SARIF results:', len(log['runs'][0]['results']))
+
       - name: Generate a compatibility shim
         run: cargo run --quiet -- scan examples/vulnerable --shim-dir build/shim --fail-on none --quiet
 

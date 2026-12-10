@@ -9,6 +9,7 @@ mod analyzer;
 mod baseline;
 mod config;
 mod reporter;
+mod sarif;
 mod scanner;
 mod shim_generator;
 
@@ -65,6 +66,7 @@ enum ReportFormatArg {
     Text,
     Json,
     Markdown,
+    Sarif,
 }
 
 impl From<ReportFormatArg> for reporter::ReportFormat {
@@ -73,6 +75,7 @@ impl From<ReportFormatArg> for reporter::ReportFormat {
             ReportFormatArg::Text => reporter::ReportFormat::Text,
             ReportFormatArg::Json => reporter::ReportFormat::Json,
             ReportFormatArg::Markdown => reporter::ReportFormat::Markdown,
+            ReportFormatArg::Sarif => reporter::ReportFormat::Sarif,
         }
     }
 }

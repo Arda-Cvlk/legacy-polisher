@@ -99,8 +99,13 @@ pub fn fingerprint(finding: &Finding) -> String {
         .filter(|character| !character.is_whitespace())
         .collect();
 
+    hash_text(&normalized)
+}
+
+/// 64-bit FNV-1a hash rendered as lowercase hexadecimal.
+pub fn hash_text(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in normalized.as_bytes() {
+    for byte in text.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -138,6 +143,8 @@ mod tests {
             path: PathBuf::from("src/demo.c"),
             line: 10,
             column: 5,
+            end_line: 10,
+            end_column: 24,
             start_byte: 100,
             end_byte: 120,
             function: "strcpy".to_string(),

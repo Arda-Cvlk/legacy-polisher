@@ -19,6 +19,7 @@ pub enum ReportFormat {
     Text,
     Json,
     Markdown,
+    Sarif,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -87,6 +88,7 @@ pub fn render(
         ReportFormat::Text => Ok(render_text(report, &visible, min_severity, color)),
         ReportFormat::Json => render_json(report, &visible, min_severity),
         ReportFormat::Markdown => Ok(render_markdown(report, &visible, min_severity)),
+        ReportFormat::Sarif => crate::sarif::render(report, &visible),
     }
 }
 
