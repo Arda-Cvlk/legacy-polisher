@@ -245,7 +245,7 @@ suppresses a finding only when safety is provable from the call site:
 
 - `strcpy(dst, "literal")` where the literal, including its terminator, fits the
   declared destination array.
-- `memcpy(dst, src, sizeof dst)` and `memmove` with the same shape.
+- `memcpy(dst, src, sizeof dst)` bounded by the size of the destination array.
 - `strncpy(dst, "literal", n)` where the literal is fully copied and terminated
   within the destination.
 - `scanf("%4s", dst)` where every conversion has an explicit width that fits the
