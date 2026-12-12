@@ -27,6 +27,7 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 ## Features
 
 - Runs on Linux, macOS, and Windows with the native Rust toolchain.
+- Parallel file analysis (`--jobs N`), so large codebases finish quickly.
 - Recursive C/C++ source discovery with `walkdir`.
 - Tree-sitter parsing for C and C++.
 - Detection of 34 legacy APIs, including `strcpy`, `strcat`, `sprintf`, `gets`,
@@ -270,6 +271,26 @@ Blocks guarded by `#if 0` are never compiled, so findings inside them are
 skipped. For `#if 1` the alternative branches are skipped. Unknown conditions,
 including `#ifdef`, leave every branch in place.
 
+### Performance
+
+Files are parsed in parallel by default, with one tree-sitter parser per worker.
+`--jobs N` caps the worker count; when it is omitted the tool uses the available
+parallelism and honors `RAYON_NUM_THREADS`. Output order is independent of
+thread count, so reports and baselines stay stable.
+
+Measured with a release build on a 12-thread development machine:
+
+| Corpus | Files | Size | `--jobs 1` | Default |
+| --- | ---: | ---: | ---: | ---: |
+| KDE Klassy (C++) | 182 | 1.6 MB | 0.51 s | 0.18 s |
+| KDE KWi (C++) | 127 | 1.0 MB | 0.37 s | 0.07 s |
+| Linux kernel headers | 22,982 | 159.5 MB | 37.6 s | 5.9 s |
+| `/usr/include` | 39,337 | 332.2 MB | 128.0 s | 19.8 s |
+
+Times include source discovery, parsing, analysis, and report generation. They
+vary with core count and how much code lives in each file. Use `--jobs 1` when
+profiling or when a single-threaded run is required.
+
 ### GitHub code scanning
 
 SARIF output plugs into GitHub code scanning, which shows findings on the pull
@@ -357,6 +378,12 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--diff REV` | Report only findings that overlap lines changed since `REV`. Requires Git. |
 | `--show-suppressed-context` | List findings hidden by context-aware analysis on stderr, with the reason for each. |
 | `--quiet` | Suppress progress messages on stderr. |
+
+#### Performance options
+
+| Option | Description |
+| --- | --- |
+| `--jobs N` | Number of worker threads. Defaults to the available parallelism. |
 
 #### Baseline options
 
@@ -503,7 +530,8 @@ The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
   `namespace`, or `std::`.
 - Source files are parsed as UTF-8. A UTF-8 BOM is accepted; UTF-16 files are
   reported and skipped.
-- Parsing is sequential. Parallel file analysis is a natural next step.
+- Parsing is parallel, but analysis is local to each file: the tool does not
+  follow types or symbols across translation units.
 - The compatibility helpers recreate POSIX-style APIs such as `strlcpy`,
   `asprintf`, and `getline` on platforms where they are missing. The generated
   code itself is portable C11.

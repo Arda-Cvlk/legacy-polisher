@@ -12,11 +12,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
-use crate::scanner::{Language, ScanResult, SkippedFile};
+use crate::scanner::{Language, ScanResult, SkippedFile, SourceFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -552,6 +553,8 @@ pub struct AnalyzeOptions {
     pub context_aware: bool,
     /// Record context-suppressed findings so they can be shown to the user.
     pub keep_suppressed_context: bool,
+    /// Worker threads. Zero selects the available parallelism.
+    pub jobs: usize,
 }
 
 impl Default for AnalyzeOptions {
@@ -559,13 +562,32 @@ impl Default for AnalyzeOptions {
         Self {
             context_aware: true,
             keep_suppressed_context: false,
+            jobs: 0,
         }
     }
 }
 
 pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisReport> {
     let started = Instant::now();
-    let mut file_reports = Vec::new();
+
+    let mut builder = rayon::ThreadPoolBuilder::new();
+    if options.jobs > 0 {
+        builder = builder.num_threads(options.jobs);
+    }
+    let pool = builder.build().context("failed to start worker threads")?;
+
+    // `collect` preserves file order, so the report is deterministic even
+    // though files are parsed concurrently.
+    let outcomes: Vec<FileOutcome> = pool.install(|| {
+        scan.files
+            .par_iter()
+            .map_init(Parser::new, |parser, source_file| {
+                analyze_file(source_file, options, parser)
+            })
+            .collect()
+    });
+
+    let mut file_reports = Vec::with_capacity(outcomes.len());
     let mut findings = Vec::new();
     let mut diagnostics = Vec::new();
     let mut bytes_scanned = 0u64;
@@ -573,49 +595,16 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
     let mut suppressed_context = 0usize;
     let mut suppressed_context_findings = Vec::new();
 
-    for source_file in &scan.files {
-        let bytes = match fs::read(&source_file.path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                diagnostics.push(Diagnostic {
-                    path: source_file.path.clone(),
-                    line: None,
-                    column: None,
-                    message: format!("failed to read file: {error}"),
-                });
-                continue;
-            }
-        };
-
-        if is_utf16(&bytes) {
-            diagnostics.push(Diagnostic {
-                path: source_file.path.clone(),
-                line: None,
-                column: None,
-                message: "UTF-16 source files are not supported; convert the file to UTF-8"
-                    .to_string(),
-            });
-            continue;
+    for outcome in outcomes {
+        bytes_scanned += outcome.bytes_scanned;
+        suppressed_inline += outcome.suppressed_inline;
+        suppressed_context += outcome.suppressed_context;
+        suppressed_context_findings.extend(outcome.suppressed_context_findings);
+        diagnostics.extend(outcome.diagnostics);
+        findings.extend(outcome.findings);
+        if let Some(file) = outcome.file {
+            file_reports.push(file);
         }
-
-        bytes_scanned += bytes.len() as u64;
-        let source = strip_utf8_bom(&bytes);
-        let language = resolve_language(source_file.language, &source_file.path, source);
-        let analysis = analyze_source(&source_file.path, language, source, options);
-
-        suppressed_inline += analysis.suppressed_inline;
-        suppressed_context += analysis.suppressed_context;
-        suppressed_context_findings.extend(analysis.suppressed_context_findings);
-        diagnostics.extend(analysis.diagnostics);
-
-        file_reports.push(FileReport {
-            path: source_file.path.clone(),
-            language,
-            bytes: bytes.len() as u64,
-            findings: analysis.findings.len(),
-            has_parse_errors: analysis.has_parse_errors,
-        });
-        findings.extend(analysis.findings);
     }
 
     findings.sort_by(|left, right| {
@@ -661,14 +650,86 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
     })
 }
 
+/// Per-file analysis result, produced independently by one worker.
+struct FileOutcome {
+    file: Option<FileReport>,
+    findings: Vec<Finding>,
+    diagnostics: Vec<Diagnostic>,
+    suppressed_inline: usize,
+    suppressed_context: usize,
+    suppressed_context_findings: Vec<ContextSuppression>,
+    bytes_scanned: u64,
+}
+
+impl FileOutcome {
+    fn diagnostic(path: &Path, message: String) -> Self {
+        Self {
+            file: None,
+            findings: Vec::new(),
+            diagnostics: vec![Diagnostic {
+                path: path.to_path_buf(),
+                line: None,
+                column: None,
+                message,
+            }],
+            suppressed_inline: 0,
+            suppressed_context: 0,
+            suppressed_context_findings: Vec::new(),
+            bytes_scanned: 0,
+        }
+    }
+}
+
+fn analyze_file(
+    source_file: &SourceFile,
+    options: AnalyzeOptions,
+    parser: &mut Parser,
+) -> FileOutcome {
+    let path = &source_file.path;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return FileOutcome::diagnostic(path, format!("failed to read file: {error}"));
+        }
+    };
+
+    if is_utf16(&bytes) {
+        return FileOutcome::diagnostic(
+            path,
+            "UTF-16 source files are not supported; convert the file to UTF-8".to_string(),
+        );
+    }
+
+    let bytes_scanned = bytes.len() as u64;
+    let source = strip_utf8_bom(&bytes);
+    let language = resolve_language(source_file.language, path, source);
+    let analysis = analyze_source(path, language, source, options, parser);
+
+    FileOutcome {
+        file: Some(FileReport {
+            path: path.clone(),
+            language,
+            bytes: bytes_scanned,
+            findings: analysis.findings.len(),
+            has_parse_errors: analysis.has_parse_errors,
+        }),
+        findings: analysis.findings,
+        diagnostics: analysis.diagnostics,
+        suppressed_inline: analysis.suppressed_inline,
+        suppressed_context: analysis.suppressed_context,
+        suppressed_context_findings: analysis.suppressed_context_findings,
+        bytes_scanned,
+    }
+}
+
 fn analyze_source(
     path: &Path,
     language: Language,
     source: &[u8],
     options: AnalyzeOptions,
+    parser: &mut Parser,
 ) -> SourceAnalysis {
     let mut diagnostics = Vec::new();
-    let mut parser = Parser::new();
     let ts_language: tree_sitter::Language = match language {
         Language::C => tree_sitter_c::LANGUAGE.into(),
         Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
@@ -1732,6 +1793,7 @@ mod tests {
     }
 
     fn analyze_text(source: &str) -> SourceAnalysis {
+        let mut parser = Parser::new();
         analyze_source(
             Path::new("demo.c"),
             Language::C,
@@ -1739,7 +1801,9 @@ mod tests {
             AnalyzeOptions {
                 context_aware: true,
                 keep_suppressed_context: true,
+                jobs: 1,
             },
+            &mut parser,
         )
     }
 
@@ -2005,5 +2069,66 @@ mod tests {
             let analysis = analyze_text(source);
             let _ = analysis.findings.len();
         }
+    }
+
+    #[test]
+    fn parallel_and_sequential_analysis_match() {
+        let build_scan = || ScanResult {
+            root: PathBuf::from("examples/vulnerable"),
+            files: vec![
+                SourceFile {
+                    path: PathBuf::from("examples/vulnerable/demo.c"),
+                    language: Language::C,
+                    bytes: 0,
+                },
+                SourceFile {
+                    path: PathBuf::from("examples/vulnerable/demo.cpp"),
+                    language: Language::Cpp,
+                    bytes: 0,
+                },
+                SourceFile {
+                    path: PathBuf::from("examples/vulnerable/legacy.h"),
+                    language: Language::C,
+                    bytes: 0,
+                },
+            ],
+            skipped: Vec::new(),
+            total_bytes: 0,
+        };
+
+        let sequential = analyze(
+            build_scan(),
+            AnalyzeOptions {
+                jobs: 1,
+                ..Default::default()
+            },
+        )
+        .expect("sequential analysis");
+        let parallel = analyze(
+            build_scan(),
+            AnalyzeOptions {
+                jobs: 4,
+                ..Default::default()
+            },
+        )
+        .expect("parallel analysis");
+
+        assert_eq!(
+            serde_json::to_string(&sequential.findings).unwrap(),
+            serde_json::to_string(&parallel.findings).unwrap()
+        );
+        assert_eq!(sequential.suppressed_context, parallel.suppressed_context);
+        assert_eq!(
+            sequential
+                .files
+                .iter()
+                .map(|file| (&file.path, file.findings))
+                .collect::<Vec<_>>(),
+            parallel
+                .files
+                .iter()
+                .map(|file| (&file.path, file.findings))
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -83,6 +83,27 @@ jobs:
           cargo run --quiet -- scan examples/vulnerable --diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 --fail-on none --quiet --format json --output diff-all.json
           python -c "import json; a=json.load(open('diff-none.json'))['total_findings']; b=json.load(open('diff-all.json'))['total_findings']; assert (a,b)==(0,14), (a,b); print('diff filter:', a, 'unchanged,', b, 'changed')"
 
+      - name: Check deterministic parallel output (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo run --quiet -- scan examples/vulnerable --jobs 1 --fail-on none --quiet --format json --output jobs1.json
+          cargo run --quiet -- scan examples/vulnerable --jobs 4 --fail-on none --quiet --format json --output jobs4.json
+          python3 - <<'PY'
+          import json
+          one = json.load(open('jobs1.json'))
+          four = json.load(open('jobs4.json'))
+          assert one['findings'] == four['findings'], 'findings differ by thread count'
+          assert one['suppressed_context'] == four['suppressed_context']
+          print('parallel output:', len(one['findings']), 'findings, deterministic')
+          PY
+
+      - name: Check deterministic parallel output (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo run --quiet -- scan examples/vulnerable --jobs 1 --fail-on none --quiet --format json --output jobs1.json
+          cargo run --quiet -- scan examples/vulnerable --jobs 4 --fail-on none --quiet --format json --output jobs4.json
+          python -c "import json; a=json.load(open('jobs1.json')); b=json.load(open('jobs4.json')); assert a['findings']==b['findings'], 'findings differ by thread count'; assert a['suppressed_context']==b['suppressed_context']; print('parallel output:', len(a['findings']), 'findings, deterministic')"
+
       - name: Generate a compatibility shim
         run: cargo run --quiet -- scan examples/vulnerable --shim-dir build/shim --fail-on none --quiet
 

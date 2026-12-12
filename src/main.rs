@@ -257,6 +257,10 @@ struct ScanArgs {
     #[arg(long, help_heading = "Report options")]
     show_suppressed_context: bool,
 
+    /// Number of worker threads. Defaults to the available parallelism.
+    #[arg(long, value_name = "N", help_heading = "Performance options")]
+    jobs: Option<usize>,
+
     /// Suppress progress messages on stderr.
     #[arg(long, help_heading = "Report options")]
     quiet: bool,
@@ -338,6 +342,10 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         bail!("--dry-run requires --shim or --shim-dir");
     }
 
+    if let Some(0) = args.jobs {
+        bail!("--jobs must be at least 1");
+    }
+
     let config = config::Config::resolve(args.config.as_deref(), &args.path)?;
     if !args.quiet {
         if let Some(path) = &config.path {
@@ -361,6 +369,7 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         analyzer::AnalyzeOptions {
             context_aware: config.context_aware,
             keep_suppressed_context: args.show_suppressed_context,
+            jobs: args.jobs.unwrap_or(0),
         },
     )?;
     config.apply(&mut report);
