@@ -508,6 +508,8 @@ pub struct AnalysisReport {
     pub suppressed_context: usize,
     pub suppressed_config: usize,
     pub suppressed_baseline: usize,
+    /// Context-suppressed findings, populated only when requested.
+    pub suppressed_context_findings: Vec<ContextSuppression>,
 }
 
 impl AnalysisReport {
@@ -535,17 +537,28 @@ struct SourceAnalysis {
     has_parse_errors: bool,
     suppressed_inline: usize,
     suppressed_context: usize,
+    suppressed_context_findings: Vec<ContextSuppression>,
+}
+
+/// A finding that context-aware analysis proved safe, kept for auditability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSuppression {
+    pub finding: Finding,
+    pub reason: &'static str,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct AnalyzeOptions {
     pub context_aware: bool,
+    /// Record context-suppressed findings so they can be shown to the user.
+    pub keep_suppressed_context: bool,
 }
 
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {
             context_aware: true,
+            keep_suppressed_context: false,
         }
     }
 }
@@ -558,6 +571,7 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
     let mut bytes_scanned = 0u64;
     let mut suppressed_inline = 0usize;
     let mut suppressed_context = 0usize;
+    let mut suppressed_context_findings = Vec::new();
 
     for source_file in &scan.files {
         let bytes = match fs::read(&source_file.path) {
@@ -591,6 +605,7 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
 
         suppressed_inline += analysis.suppressed_inline;
         suppressed_context += analysis.suppressed_context;
+        suppressed_context_findings.extend(analysis.suppressed_context_findings);
         diagnostics.extend(analysis.diagnostics);
 
         file_reports.push(FileReport {
@@ -609,6 +624,14 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
             .then_with(|| left.line.cmp(&right.line))
             .then_with(|| left.column.cmp(&right.column))
             .then_with(|| left.severity.cmp(&right.severity))
+    });
+
+    suppressed_context_findings.sort_by(|left, right| {
+        left.finding
+            .path
+            .cmp(&right.finding.path)
+            .then_with(|| left.finding.line.cmp(&right.finding.line))
+            .then_with(|| left.finding.column.cmp(&right.finding.column))
     });
 
     let stats = Stats::from_findings(
@@ -634,6 +657,7 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
         suppressed_context,
         suppressed_config: 0,
         suppressed_baseline: 0,
+        suppressed_context_findings,
     })
 }
 
@@ -663,6 +687,7 @@ fn analyze_source(
             has_parse_errors: true,
             suppressed_inline: 0,
             suppressed_context: 0,
+            suppressed_context_findings: Vec::new(),
         };
     }
 
@@ -679,6 +704,7 @@ fn analyze_source(
             has_parse_errors: true,
             suppressed_inline: 0,
             suppressed_context: 0,
+            suppressed_context_findings: Vec::new(),
         };
     };
 
@@ -706,23 +732,31 @@ fn analyze_source(
     let lines: Vec<&str> = text.lines().collect();
     let mut findings = Vec::new();
     let mut suppressed_context = 0usize;
+    let mut suppressed_context_findings = Vec::new();
+    let globals = collect_global_arrays(root, source);
     let mut stack = vec![root];
 
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
             if let Some(finding) = check_call(node, path, source, &lines) {
-                if options.context_aware && is_statically_safe(node, source, &finding.function) {
+                let reason = if options.context_aware {
+                    static_safety(node, source, &finding.function, &globals)
+                } else {
+                    None
+                };
+
+                if let Some(reason) = reason {
                     suppressed_context += 1;
+                    if options.keep_suppressed_context {
+                        suppressed_context_findings.push(ContextSuppression { finding, reason });
+                    }
                 } else {
                     findings.push(finding);
                 }
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
+        push_children_respecting_preprocessor(node, source, &mut stack);
     }
 
     findings.sort_by(|left, right| {
@@ -739,6 +773,52 @@ fn analyze_source(
         has_parse_errors,
         suppressed_inline,
         suppressed_context,
+        suppressed_context_findings,
+    }
+}
+
+/// Push the children of `node`, skipping inactive preprocessor branches.
+///
+/// `#if 0` bodies are never compiled, so findings inside them are noise. When a
+/// conditional is definitively `0` only the alternative branches are visited;
+/// when it is definitively `1` the alternatives are skipped. Unknown conditions
+/// keep every branch.
+fn push_children_respecting_preprocessor<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    stack: &mut Vec<Node<'tree>>,
+) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'tree>> = node.children(&mut cursor).collect();
+
+    if !matches!(node.kind(), "preproc_if" | "preproc_elif") {
+        stack.extend(children);
+        return;
+    }
+
+    let Some(condition) = node
+        .child_by_field_name("condition")
+        .and_then(|condition| node_text(condition, source))
+    else {
+        stack.extend(children);
+        return;
+    };
+
+    let condition = condition.trim();
+    let visit_alternative = if condition == "0" {
+        true
+    } else if condition == "1" {
+        false
+    } else {
+        stack.extend(children);
+        return;
+    };
+
+    for child in children {
+        let is_alternative = matches!(child.kind(), "preproc_else" | "preproc_elif");
+        if is_alternative == visit_alternative {
+            stack.push(child);
+        }
     }
 }
 
@@ -924,12 +1004,511 @@ fn directive_target(text: &str) -> Option<String> {
     }
 }
 
-/// Conservative context check used to drop findings that are provably safe.
+/// A fixed-size array declaration in a local scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArrayInfo {
+    /// Number of elements when it can be determined from the source.
+    elements: Option<usize>,
+    /// Whether the element type is `char`, `signed char`, or `unsigned char`.
+    char_like: bool,
+}
+
+/// File-scope arrays, visible inside every function unless shadowed.
+#[derive(Debug, Default)]
+struct GlobalArrays {
+    arrays: HashMap<String, Option<ArrayInfo>>,
+}
+
+impl GlobalArrays {
+    fn get(&self, name: &str) -> Option<ArrayInfo> {
+        self.arrays.get(name).copied().flatten()
+    }
+
+    fn insert(&mut self, name: String, info: ArrayInfo) {
+        match self.arrays.get(&name) {
+            None => {
+                self.arrays.insert(name, Some(info));
+            }
+            Some(Some(existing)) if *existing == info => {}
+            _ => {
+                self.arrays.insert(name, None);
+            }
+        }
+    }
+}
+
+/// Index the direct declarations of the translation unit once per file.
+fn collect_global_arrays(root: Node<'_>, source: &[u8]) -> GlobalArrays {
+    let mut globals = GlobalArrays::default();
+    if root.kind() != "translation_unit" {
+        return globals;
+    }
+
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if child.kind() != "declaration" {
+            continue;
+        }
+        let Some(type_node) = child.child_by_field_name("type") else {
+            continue;
+        };
+        let char_like = is_char_type(&node_text(type_node, source).unwrap_or_default());
+        let type_id = type_node.id();
+
+        let mut inner = child.walk();
+        for declarator in child.named_children(&mut inner) {
+            if declarator.id() == type_id {
+                continue;
+            }
+            if let Some((name, info)) = array_declaration(declarator, source, char_like) {
+                globals.insert(name, info);
+            }
+        }
+    }
+
+    globals
+}
+
+/// Return a reason string when the call is provably safe for its destination.
 ///
-/// This is filled in by the context-aware analysis pass; returning `false`
-/// keeps the finding.
-fn is_statically_safe(_node: Node<'_>, _source: &[u8], _function: &str) -> bool {
+/// The analysis is deliberately local and conservative: it only suppresses a
+/// finding when every fact needed to prove safety is visible at the call site.
+/// Anything uncertain keeps the finding, because a missed vulnerability is worse
+/// than a false positive.
+fn static_safety(
+    node: Node<'_>,
+    source: &[u8],
+    function: &str,
+    globals: &GlobalArrays,
+) -> Option<&'static str> {
+    let args = call_arguments(node);
+
+    match function {
+        "strcpy" | "stpcpy" => {
+            let [dst, src] = args.as_slice() else {
+                return None;
+            };
+            let info = resolve_array(node, *dst, source, globals)?;
+            if !info.char_like {
+                return None;
+            }
+            let capacity = info.elements?;
+            let length = string_literal_len(*src, source)? + 1;
+            (length <= capacity).then_some("string literal fits the destination buffer")
+        }
+        "memcpy" | "memmove" => {
+            let [dst, _src, count] = args.as_slice() else {
+                return None;
+            };
+            let dst_name = argument_identifier(*dst, source)?;
+            // Resolving the name proves the destination is a fixed-size array,
+            // not a pointer with an unknown pointee.
+            resolve_array(node, *dst, source, globals)?;
+            let count = node_text(*count, source)?;
+            sizeof_operand_matches(&count, &dst_name)
+                .then_some("copy size is sizeof the destination array")
+        }
+        "strncpy" => {
+            let [dst, src, count] = args.as_slice() else {
+                return None;
+            };
+            let dst_name = argument_identifier(*dst, source)?;
+            let info = resolve_array(node, *dst, source, globals)?;
+            if !info.char_like {
+                return None;
+            }
+            let capacity = info.elements?;
+            let length = string_literal_len(*src, source)? + 1;
+            let count_text = node_text(*count, source)?;
+            let count = parse_count(&count_text)
+                .or_else(|| sizeof_operand_matches(&count_text, &dst_name).then_some(capacity))?;
+
+            (length <= count && count <= capacity)
+                .then_some("string literal is NUL-terminated within the destination")
+        }
+        "scanf" | "fscanf" | "sscanf" => {
+            let format_index = if function == "scanf" { 0 } else { 1 };
+            let format_node = *args.get(format_index)?;
+            let format = string_literal_contents(format_node, source)?;
+            let specs = parse_scanf_specs(&format)?;
+            let targets = args.get(format_index + 1..)?;
+            if specs.len() != targets.len() {
+                return None;
+            }
+
+            for (spec, target) in specs.iter().zip(targets) {
+                let info = resolve_array(node, *target, source, globals)?;
+                if !info.char_like {
+                    return None;
+                }
+                if info.elements? < spec.required {
+                    return None;
+                }
+            }
+
+            Some("scanf conversions are width-bounded and fit each destination")
+        }
+        _ => None,
+    }
+}
+
+/// A parsed `scanf` conversion that writes into a character buffer.
+struct ScanfSpec {
+    /// Bytes the destination must hold, including a terminating NUL for `%s`.
+    required: usize,
+}
+
+/// Return the arguments of a call expression in source order.
+fn call_arguments<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    let Some(list) = node.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor).collect()
+}
+
+/// Return the identifier text of an argument, unwrapping parentheses.
+fn argument_identifier(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => node_text(node, source),
+        "parenthesized_expression" => node
+            .named_child(0)
+            .and_then(|child| argument_identifier(child, source)),
+        _ => None,
+    }
+}
+
+/// Resolve an argument expression to a visible array declaration.
+fn resolve_array(
+    call: Node<'_>,
+    argument: Node<'_>,
+    source: &[u8],
+    globals: &GlobalArrays,
+) -> Option<ArrayInfo> {
+    let name = argument_identifier(argument, source)?;
+    visible_array(call, &name, source, globals)
+}
+
+/// Find the array declaration visible for `name` at `call`, respecting lexical
+/// blocks and declaration order.
+///
+/// The lookup walks outward from the call and inspects only the direct
+/// declarations of each enclosing block. Any nearer declaration of the same
+/// name, even a pointer, shadows the ones outside it and disables suppression.
+fn visible_array(
+    call: Node<'_>,
+    name: &str,
+    source: &[u8],
+    globals: &GlobalArrays,
+) -> Option<ArrayInfo> {
+    let mut current = call;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "compound_statement" => match block_lookup(parent, name, call.start_byte(), source) {
+                Some(Some(info)) => return Some(info),
+                Some(None) => return None,
+                None => {}
+            },
+            "function_definition" => {
+                if parameter_declares(parent, name, source) {
+                    return None;
+                }
+                return globals.get(name);
+            }
+            // Captures may copy or alias an array in ways this pass cannot
+            // prove, so calls inside lambdas are never suppressed.
+            "lambda_expression" => return None,
+            _ => {}
+        }
+        current = parent;
+    }
+
+    globals.get(name)
+}
+
+/// Look up `name` in a block's direct declarations.
+///
+/// `None` means the block does not declare the name before the call.
+/// `Some(Some(info))` is a fixed-size array and `Some(None)` is any other
+/// declaration (a pointer, scalar, and so on) that shadows outer scopes.
+fn block_lookup(
+    block: Node<'_>,
+    name: &str,
+    before_byte: usize,
+    source: &[u8],
+) -> Option<Option<ArrayInfo>> {
+    let mut found = None;
+    let mut cursor = block.walk();
+    for child in block.named_children(&mut cursor) {
+        if child.kind() != "declaration" || child.start_byte() >= before_byte {
+            continue;
+        }
+        if let Some(result) = declaration_lookup(child, name, source) {
+            // Later declarations are closer to the call and win.
+            found = Some(result);
+        }
+    }
+
+    found
+}
+
+/// Resolve `name` within a single declaration statement.
+fn declaration_lookup(node: Node<'_>, name: &str, source: &[u8]) -> Option<Option<ArrayInfo>> {
+    let type_node = node.child_by_field_name("type")?;
+    let char_like = is_char_type(&node_text(type_node, source).unwrap_or_default());
+    let type_id = type_node.id();
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.id() == type_id || declarator_name(child, source).as_deref() != Some(name) {
+            continue;
+        }
+        let info = array_declaration(child, source, char_like)
+            .and_then(|(declared, info)| (declared == name).then_some(info));
+        return Some(info);
+    }
+
+    None
+}
+
+/// Whether a function parameter shadows `name`.
+fn parameter_declares(function: Node<'_>, name: &str, source: &[u8]) -> bool {
+    let Some(parameters) = function
+        .child_by_field_name("declarator")
+        .and_then(|declarator| first_of_kind(declarator, "parameter_list"))
+    else {
+        return false;
+    };
+
+    let mut cursor = parameters.walk();
+    for child in parameters.named_children(&mut cursor) {
+        if child.kind() != "parameter_declaration" {
+            continue;
+        }
+        if let Some(declarator) = child.child_by_field_name("declarator") {
+            if declarator_name(declarator, source).as_deref() == Some(name) {
+                return true;
+            }
+        }
+    }
+
     false
+}
+
+/// Depth-first search for the first descendant of `kind`.
+fn first_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
+    if node.kind() == kind {
+        return Some(node);
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(found) = first_of_kind(child, kind) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Extract the simple identifier a declarator introduces.
+///
+/// Returns `None` for declarators this pass cannot name, such as function
+/// pointers; callers then treat the declaration as unknown rather than safe.
+fn declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = node;
+    if current.kind() == "init_declarator" {
+        current = current.child_by_field_name("declarator")?;
+    }
+
+    loop {
+        match current.kind() {
+            "array_declarator" | "pointer_declarator" | "parenthesized_declarator" => {
+                current = current
+                    .child_by_field_name("declarator")
+                    .or_else(|| current.named_child(0))?;
+            }
+            "identifier" => return node_text(current, source),
+            _ => return None,
+        }
+    }
+}
+
+fn array_declaration(
+    node: Node<'_>,
+    source: &[u8],
+    char_like: bool,
+) -> Option<(String, ArrayInfo)> {
+    let mut current = node;
+    let mut string_initializer = None;
+
+    if current.kind() == "init_declarator" {
+        if let Some(value) = current.child_by_field_name("value") {
+            string_initializer = string_literal_len(value, source).map(|len| len + 1);
+        }
+        current = current.child_by_field_name("declarator")?;
+    }
+
+    while current.kind() == "parenthesized_declarator" {
+        current = current
+            .child_by_field_name("declarator")
+            .or_else(|| current.named_child(0))?;
+    }
+
+    if current.kind() != "array_declarator" {
+        return None;
+    }
+
+    let name_node = current.child_by_field_name("declarator")?;
+    if name_node.kind() != "identifier" {
+        return None;
+    }
+    let name = node_text(name_node, source)?;
+    let elements = current
+        .child_by_field_name("size")
+        .and_then(|size| node_text(size, source))
+        .and_then(|text| parse_count(&text))
+        .or(string_initializer);
+
+    Some((
+        name,
+        ArrayInfo {
+            elements,
+            char_like,
+        },
+    ))
+}
+
+fn is_char_type(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "const" | "volatile" | "restrict" | "_Atomic" | "__restrict" | "__restrict__"
+            )
+        })
+        .collect();
+
+    matches!(
+        words.as_slice(),
+        ["char"] | ["signed", "char"] | ["unsigned", "char"]
+    )
+}
+
+/// Byte length of a simple string literal, excluding the quotes.
+///
+/// Only single literals without escape sequences are accepted; everything else
+/// (wide strings, concatenation, escapes) is treated as unknown.
+fn string_literal_len(node: Node<'_>, source: &[u8]) -> Option<usize> {
+    string_literal_contents(node, source).map(|text| text.len())
+}
+
+fn string_literal_contents(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "string_literal" {
+        return None;
+    }
+
+    let text = node_text(node, source)?;
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.contains('"') || inner.contains('\\') {
+        return None;
+    }
+
+    Some(inner.to_string())
+}
+
+/// Whether `text` is `sizeof name` or `sizeof(name)` for exactly `name`.
+fn sizeof_operand_matches(text: &str, name: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix("sizeof") else {
+        return false;
+    };
+    let rest = rest.trim();
+    let operand = if let Some(inner) = rest.strip_prefix('(') {
+        match inner.strip_suffix(')') {
+            Some(inner) => inner.trim(),
+            None => return false,
+        }
+    } else {
+        rest
+    };
+
+    operand == name
+}
+
+/// Parse a small non-negative integer literal, allowing `u`/`l` suffixes.
+fn parse_count(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    let digits = trimmed.trim_end_matches(['u', 'U', 'l', 'L']);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+
+    digits.parse().ok()
+}
+
+/// Parse scanf conversions that write into character buffers.
+///
+/// `None` means at least one conversion is unbounded or targets a non-string
+/// type, which disables suppression for the whole call.
+fn parse_scanf_specs(format: &str) -> Option<Vec<ScanfSpec>> {
+    let bytes = format.as_bytes();
+    let mut specs = Vec::new();
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+
+        index += 1;
+        let conversion = *bytes.get(index)?;
+        if conversion == b'%' {
+            index += 1;
+            continue;
+        }
+        if conversion == b'*' {
+            return None;
+        }
+
+        let width_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        let width =
+            (index > width_start).then(|| format[width_start..index].parse::<usize>().ok())?;
+
+        let conversion = *bytes.get(index)?;
+        index += 1;
+
+        let required = match conversion {
+            b's' => width?.checked_add(1)?,
+            b'c' => width.unwrap_or(1),
+            b'[' => {
+                if bytes.get(index) == Some(&b'^') {
+                    index += 1;
+                }
+                if bytes.get(index) == Some(&b']') {
+                    index += 1;
+                }
+                while bytes.get(index).is_some_and(|byte| *byte != b']') {
+                    index += 1;
+                }
+                if bytes.get(index) != Some(&b']') {
+                    return None;
+                }
+                index += 1;
+                width?.checked_add(1)?
+            }
+            _ => return None,
+        };
+
+        specs.push(ScanfSpec { required });
+    }
+
+    Some(specs)
 }
 
 fn callee_name(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -1150,5 +1729,281 @@ mod tests {
 
         assert_eq!(apply_inline_suppressions(&mut findings, &lines), 0);
         assert_eq!(findings.len(), 1);
+    }
+
+    fn analyze_text(source: &str) -> SourceAnalysis {
+        analyze_source(
+            Path::new("demo.c"),
+            Language::C,
+            source.as_bytes(),
+            AnalyzeOptions {
+                context_aware: true,
+                keep_suppressed_context: true,
+            },
+        )
+    }
+
+    #[test]
+    fn suppresses_strcpy_with_literal_that_fits() {
+        let analysis = analyze_text(r#"void f(void) { char b[8]; strcpy(b, "abc"); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+        assert_eq!(analysis.suppressed_context_findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_strcpy_with_unbounded_source() {
+        let analysis = analyze_text(r#"void f(const char *s) { char b[8]; strcpy(b, s); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.suppressed_context, 0);
+    }
+
+    #[test]
+    fn keeps_strcpy_when_literal_does_not_fit() {
+        let analysis = analyze_text(r#"void f(void) { char b[4]; strcpy(b, "abcdef"); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_strcpy_into_a_pointer_destination() {
+        let analysis = analyze_text(r#"void f(char *d) { char b[8]; strcpy(d, "abc"); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn suppresses_memcpy_using_sizeof_destination() {
+        let analysis = analyze_text(r#"void f(char *s) { char b[16]; memcpy(b, s, sizeof b); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn suppresses_memcpy_using_sizeof_with_parentheses() {
+        let analysis = analyze_text(r#"void f(char *s) { char b[16]; memcpy(b, s, sizeof(b)); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn keeps_memcpy_with_wrong_size() {
+        let analysis = analyze_text(r#"void f(char *s) { char b[16]; memcpy(b, s, 32); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn suppresses_strncpy_with_literal_within_capacity() {
+        let analysis = analyze_text(r#"void f(void) { char b[16]; strncpy(b, "abc", sizeof b); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn keeps_strncpy_when_literal_does_not_fit() {
+        let analysis =
+            analyze_text(r#"void f(void) { char b[4]; strncpy(b, "abcdef", sizeof b); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn suppresses_width_bounded_scanf() {
+        let analysis = analyze_text(r#"void f(void) { char b[8]; scanf("%4s", b); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn keeps_scanf_without_a_width() {
+        let analysis = analyze_text(r#"void f(void) { char b[8]; scanf("%s", b); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_scanf_when_the_buffer_is_too_small() {
+        let analysis = analyze_text(r#"void f(void) { char b[4]; scanf("%4s", b); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_scanf_with_a_numeric_conversion() {
+        let analysis =
+            analyze_text(r#"void f(void) { char b[8]; int n; scanf("%4s %d", b, &n); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn scopes_do_not_leak_between_functions() {
+        let analysis = analyze_text(
+            r#"
+            void a(void) { char big[64]; strcpy(big, "ok"); }
+            void b(void) { strcpy(big, "ok"); }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn file_scope_arrays_are_visible_inside_functions() {
+        let analysis = analyze_text(r#"char global[32]; void f(void) { strcpy(global, "abc"); }"#);
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn local_arrays_shadow_file_scope_arrays() {
+        let analysis = analyze_text(
+            r#"char global[64]; void f(void) { char global[2]; strcpy(global, "abcdef"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn inner_block_arrays_do_not_leak_outward() {
+        let analysis = analyze_text(
+            r#"
+            void f(char *b) {
+                {
+                    char b[64];
+                    strcpy(b, "abc");
+                }
+                strcpy(b, "x");
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn member_arrays_are_not_resolved() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               void f(struct s *p, char *src) { memcpy(p->buf, src, sizeof p->buf); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn pointer_parameters_shadow_file_scope_arrays() {
+        let analysis = analyze_text(r#"char b[64]; void f(char *b) { strcpy(b, "x"); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn array_parameters_decay_and_are_not_treated_as_arrays() {
+        let analysis =
+            analyze_text(r#"char b[64]; void f(char b[8]) { strcpy(b, "abcdefghij"); }"#);
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn inner_pointer_declarations_shadow_outer_arrays() {
+        let analysis = analyze_text(
+            r#"
+            void f(char *p) {
+                char b[64];
+                {
+                    char *b = p;
+                    strcpy(b, "x");
+                }
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn skips_findings_in_if_zero_branches() {
+        let analysis = analyze_text(
+            r#"
+            void f(void) {
+            #if 0
+                char b[4];
+                strcpy(b, s);
+            #else
+                char c[4];
+                strcpy(c, s);
+            #endif
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.findings[0].call, "strcpy(c, s)");
+    }
+
+    #[test]
+    fn skips_alternatives_of_if_one() {
+        let analysis = analyze_text(
+            r#"
+            void f(void) {
+            #if 1
+                char b[4];
+                strcpy(b, s);
+            #else
+                char c[4];
+                strcpy(c, s);
+            #endif
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.findings[0].call, "strcpy(b, s)");
+    }
+
+    #[test]
+    fn keeps_both_branches_for_unknown_conditions() {
+        let analysis = analyze_text(
+            r#"
+            void f(void) {
+            #ifdef FEATURE
+                char b[4];
+                strcpy(b, s);
+            #else
+                char c[4];
+                strcpy(c, s);
+            #endif
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+    }
+
+    #[test]
+    fn malformed_input_does_not_panic() {
+        for source in [
+            "",
+            "void f(void) {",
+            "strcpy(",
+            "char b[",
+            "#if 0\nstrcpy(a, b);\n#endif\n",
+            "void f(void) { char b[] = \"abc\"; strcpy(b, \"abcdef\"); }",
+        ] {
+            let analysis = analyze_text(source);
+            let _ = analysis.findings.len();
+        }
     }
 }

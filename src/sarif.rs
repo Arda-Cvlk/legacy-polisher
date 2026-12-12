@@ -507,6 +507,7 @@ mod tests {
             suppressed_context: 0,
             suppressed_config: 0,
             suppressed_baseline: 0,
+            suppressed_context_findings: Vec::new(),
         }
     }
 

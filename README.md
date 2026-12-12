@@ -37,6 +37,10 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Baselines so existing findings do not block CI, plus inline
   `lp-ignore` comments for individual call sites.
 - `--diff REV` to report only findings on lines changed since a Git revision.
+- Context-aware analysis that suppresses findings it can prove safe, such as a
+  `strcpy` from a string literal that fits the destination, without hiding
+  anything uncertain. `--show-suppressed-context` lists what was suppressed.
+- `#if 0` branches are skipped, so dead code no longer produces findings.
 - Optional `.legacy-polisher.toml` configuration for rule severity, disabled
   rules, and path excludes.
 - Optional generated shim with checked wrappers and portable compatibility
@@ -201,6 +205,7 @@ Create `.legacy-polisher.toml` next to the scan root (or pass `--config FILE`):
 ```toml
 min_severity = "low"
 fail_on = "high"
+context_aware = true
 exclude = ["vendor/*", "third_party/*"]
 
 [rules]
@@ -231,6 +236,39 @@ changed. Findings outside the repository are ignored.
 diff filter then narrows the rest to changed lines. For pull requests, `--diff`
 is usually stronger on its own because it also hides new findings in code the
 pull request did not touch.
+
+### Context-aware analysis
+
+Not every `strcpy` is a vulnerability. Context-aware analysis looks at the
+declaration of the destination in the same function (or at file scope) and
+suppresses a finding only when safety is provable from the call site:
+
+- `strcpy(dst, "literal")` where the literal, including its terminator, fits the
+  declared destination array.
+- `memcpy(dst, src, sizeof dst)` and `memmove` with the same shape.
+- `strncpy(dst, "literal", n)` where the literal is fully copied and terminated
+  within the destination.
+- `scanf("%4s", dst)` where every conversion has an explicit width that fits the
+  destination. Numeric conversions and unbounded `%s` keep the finding.
+
+Pointer destinations, member arrays, variable-length arrays, unknown sizes, and
+anything the parser cannot resolve keep the finding. A nearer declaration of the
+same name, including a pointer or a function parameter, also keeps it, so a
+shadowed array can never make an unsafe call look safe. The analysis is local on
+purpose: it never assumes facts that are not visible in the file. Because a
+suppression can hide a real defect, it is never silent:
+
+```sh
+legacy-polisher scan . --show-suppressed-context
+```
+
+This prints each suppressed finding to stderr with a one-line reason. The count
+is also reported in the summary as `context N`. Set `context_aware = false` in
+`.legacy-polisher.toml` to disable the whole pass.
+
+Blocks guarded by `#if 0` are never compiled, so findings inside them are
+skipped. For `#if 1` the alternative branches are skipped. Unknown conditions,
+including `#ifdef`, leave every branch in place.
 
 ### GitHub code scanning
 
@@ -283,11 +321,11 @@ examples/vulnerable/demo.c
         Fix: Read with fgets(buffer, sizeof buffer, stdin) and strip the trailing newline.
         Shim: lp_gets()
 
-    19:5    CRITICAL  strcpy  CWE-120
-        Unbounded string copy can overflow the destination buffer.
-        > strcpy(message, "Hello, ");
-        Fix: Use snprintf(dst, sizeof dst, "%s", src) or the checked lp_strcpy() shim.
-        Shim: lp_strcpy()
+    20:5    CRITICAL  strcat  CWE-120
+        Unbounded string concatenation can overflow the destination buffer.
+        > strcat(message, name);
+        Fix: Use snprintf at the end of the buffer or the checked lp_strcat() shim.
+        Shim: lp_strcat()
 ```
 
 ## Commands
@@ -317,6 +355,7 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--min-severity low\|medium\|high\|critical` | Hide lower-severity findings. Default: `low` (or config). |
 | `--fail-on none\|low\|medium\|high\|critical` | Exit with status 1 at or above this severity. Default: `high` (or config). |
 | `--diff REV` | Report only findings that overlap lines changed since `REV`. Requires Git. |
+| `--show-suppressed-context` | List findings hidden by context-aware analysis on stderr, with the reason for each. |
 | `--quiet` | Suppress progress messages on stderr. |
 
 #### Baseline options

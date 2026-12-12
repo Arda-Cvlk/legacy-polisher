@@ -253,6 +253,10 @@ struct ScanArgs {
     #[arg(long, value_name = "REV", help_heading = "Report options")]
     diff: Option<String>,
 
+    /// List findings hidden by context-aware analysis and why.
+    #[arg(long, help_heading = "Report options")]
+    show_suppressed_context: bool,
+
     /// Suppress progress messages on stderr.
     #[arg(long, help_heading = "Report options")]
     quiet: bool,
@@ -356,6 +360,7 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         scan_result,
         analyzer::AnalyzeOptions {
             context_aware: config.context_aware,
+            keep_suppressed_context: args.show_suppressed_context,
         },
     )?;
     config.apply(&mut report);
@@ -430,6 +435,10 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
 
     let rendered = reporter::render(&report, args.format.into(), min_severity, report_color)?;
     emit(&rendered, args.output.as_deref())?;
+
+    if args.show_suppressed_context && !report.suppressed_context_findings.is_empty() {
+        eprint!("{}", reporter::render_suppressed_context(&report));
+    }
 
     if args.shim || args.shim_dir.is_some() {
         let output_dir = args

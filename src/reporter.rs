@@ -92,6 +92,34 @@ pub fn render(
     }
 }
 
+/// Render findings hidden by context-aware analysis as a plain-text list.
+///
+/// This is printed to stderr so it never disturbs the primary report on stdout.
+pub fn render_suppressed_context(report: &AnalysisReport) -> String {
+    let mut output = String::new();
+    output.push_str(&format!(
+        "Context-suppressed findings ({}):\n",
+        report.suppressed_context_findings.len()
+    ));
+
+    for suppression in &report.suppressed_context_findings {
+        let finding = &suppression.finding;
+        output.push_str(&format!(
+            "  {}:{}:{}  {} - {}\n",
+            display_path(&finding.path),
+            finding.line,
+            finding.column,
+            finding.function,
+            suppression.reason
+        ));
+        if !finding.call.is_empty() {
+            output.push_str(&format!("      {}\n", finding.call));
+        }
+    }
+
+    output
+}
+
 fn render_json(
     report: &AnalysisReport,
     visible: &[&Finding],
