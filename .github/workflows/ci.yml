@@ -83,6 +83,60 @@ jobs:
           cargo run --quiet -- scan examples/vulnerable --diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 --fail-on none --quiet --format json --output diff-all.json
           python -c "import json; a=json.load(open('diff-none.json'))['total_findings']; b=json.load(open('diff-all.json'))['total_findings']; assert (a,b)==(0,14), (a,b); print('diff filter:', a, 'unchanged,', b, 'changed')"
 
+      - name: Check triage views (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo run --quiet -- scan examples/vulnerable --stats --group-by rule --explain --fail-on none --quiet --format json --output triage.json
+          cargo run --quiet -- scan examples/vulnerable --stats --group-by rule --explain --fail-on none --quiet --format text --output triage.txt
+          grep -q 'strcat (unsafe-strcat)' triage.txt
+          grep -q 'Rule explanations' triage.txt
+          grep -q 'By rule:' triage.txt
+          python3 - <<'PY'
+          import json
+          report = json.load(open('triage.json'))
+          assert report['statistics']['files_with_findings'] == 3
+          assert report['statistics']['by_rule'][0]['rule_id'] == 'unsafe-strcat'
+          assert report['statistics']['by_rule'][0]['findings'] == 3
+          assert len(report['rule_explanations']) == 9
+          print('triage views:', len(report['statistics']['by_rule']), 'rules')
+          PY
+
+      - name: Check baseline metadata and expiry (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo run --quiet -- scan examples/vulnerable --write-baseline baseline.json --baseline-owner ci --baseline-reason accepted --baseline-expires 2027-01-31 --fail-on none --quiet
+          python3 - <<'PY'
+          import json
+          entry = json.load(open('baseline.json'))['entries'][0]
+          assert entry['owner'] == 'ci', entry
+          assert entry['reason'] == 'accepted', entry
+          assert entry['expires'] == '2027-01-31', entry
+          PY
+          cargo run --quiet -- scan examples/vulnerable --baseline baseline.json --fail-on none --quiet --format json --output baseline-active.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open('baseline-active.json'))
+          assert report['total_findings'] == 0, report['total_findings']
+          assert report['suppressed_baseline'] == 14, report['suppressed_baseline']
+          print('active baseline: 14 suppressed')
+          PY
+          python3 - <<'PY'
+          import json
+          path = 'baseline.json'
+          data = json.load(open(path))
+          for entry in data['entries']:
+              entry['expires'] = '2020-01-01'
+          json.dump(data, open('baseline-expired.json', 'w'))
+          PY
+          cargo run --quiet -- scan examples/vulnerable --baseline baseline-expired.json --fail-on none --quiet --format json --output baseline-expired-report.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open('baseline-expired-report.json'))
+          assert report['total_findings'] == 14, report['total_findings']
+          assert report['suppressed_baseline'] == 0, report['suppressed_baseline']
+          print('expired baseline: findings returned')
+          PY
+
       - name: Check deterministic parallel output (Unix)
         if: runner.os != 'Windows'
         run: |

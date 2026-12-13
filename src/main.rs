@@ -82,6 +82,27 @@ impl From<ReportFormatArg> for reporter::ReportFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum GroupByArg {
+    File,
+    Rule,
+    Severity,
+    Directory,
+    Cwe,
+}
+
+impl From<GroupByArg> for reporter::GroupBy {
+    fn from(value: GroupByArg) -> Self {
+        match value {
+            GroupByArg::File => reporter::GroupBy::File,
+            GroupByArg::Rule => reporter::GroupBy::Rule,
+            GroupByArg::Severity => reporter::GroupBy::Severity,
+            GroupByArg::Directory => reporter::GroupBy::Directory,
+            GroupByArg::Cwe => reporter::GroupBy::Cwe,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum SeverityFilter {
     Low,
     Medium,
@@ -257,6 +278,24 @@ struct ScanArgs {
     #[arg(long, help_heading = "Report options")]
     show_suppressed_context: bool,
 
+    /// Group findings by field in text and Markdown reports.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "file",
+        value_name = "FIELD",
+        help_heading = "Report options"
+    )]
+    group_by: GroupByArg,
+
+    /// Add a breakdown by rule and top files to the report.
+    #[arg(long, help_heading = "Report options")]
+    stats: bool,
+
+    /// Explain the rules behind the reported findings.
+    #[arg(long, help_heading = "Report options")]
+    explain: bool,
+
     /// Number of worker threads. Defaults to the available parallelism.
     #[arg(long, value_name = "N", help_heading = "Performance options")]
     jobs: Option<usize>,
@@ -272,6 +311,33 @@ struct ScanArgs {
     /// Write the current findings to FILE as a new baseline.
     #[arg(long, value_name = "FILE", help_heading = "Baseline options")]
     write_baseline: Option<PathBuf>,
+
+    /// Owner recorded in every entry of a new baseline.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "write_baseline",
+        help_heading = "Baseline options"
+    )]
+    baseline_owner: Option<String>,
+
+    /// Reason recorded in every entry of a new baseline.
+    #[arg(
+        long,
+        value_name = "TEXT",
+        requires = "write_baseline",
+        help_heading = "Baseline options"
+    )]
+    baseline_reason: Option<String>,
+
+    /// Expiry date (YYYY-MM-DD) recorded in every entry of a new baseline.
+    #[arg(
+        long,
+        value_name = "DATE",
+        requires = "write_baseline",
+        help_heading = "Baseline options"
+    )]
+    baseline_expires: Option<String>,
 
     /// Generate a compatibility shim in legacy-shim/.
     #[arg(long, help_heading = "Shim options")]
@@ -346,6 +412,10 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         bail!("--jobs must be at least 1");
     }
 
+    if let Some(date) = &args.baseline_expires {
+        baseline::validate_date(date)?;
+    }
+
     let config = config::Config::resolve(args.config.as_deref(), &args.path)?;
     if !args.quiet {
         if let Some(path) = &config.path {
@@ -385,7 +455,12 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         .unwrap_or(FailOn::High);
 
     if let Some(path) = &args.write_baseline {
-        let snapshot = baseline::build(&report.findings, &report.root);
+        let metadata = baseline::BaselineMetadata {
+            owner: args.baseline_owner.clone(),
+            reason: args.baseline_reason.clone(),
+            expires: args.baseline_expires.clone(),
+        };
+        let snapshot = baseline::build(&report.findings, &report.root, &metadata);
         baseline::save(path, &snapshot)?;
         if !args.quiet {
             eprintln!(
@@ -399,14 +474,22 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
 
     if let Some(path) = &args.baseline {
         let snapshot = baseline::load(path)?;
-        let suppressed = baseline::suppress(&mut report, &snapshot);
+        let outcome = baseline::suppress(&mut report, &snapshot);
         if !args.quiet {
             eprintln!(
                 "{} {} finding(s) via {}",
                 "Baseline suppressed:".yellow().bold(),
-                suppressed,
+                outcome.suppressed,
                 path.display()
             );
+            if outcome.expired > 0 {
+                eprintln!(
+                    "{} {} expired entr{} ignored; refresh the baseline to review them.",
+                    "Baseline expired:".yellow().bold(),
+                    outcome.expired,
+                    if outcome.expired == 1 { "y" } else { "ies" }
+                );
+            }
         }
     }
 
@@ -442,7 +525,15 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         resolve_color(color_mode, io::stdout().is_terminal())
     };
 
-    let rendered = reporter::render(&report, args.format.into(), min_severity, report_color)?;
+    let render_options = reporter::RenderOptions {
+        format: args.format.into(),
+        min_severity,
+        color: report_color,
+        group_by: args.group_by.into(),
+        stats: args.stats,
+        explain: args.explain,
+    };
+    let rendered = reporter::render(&report, render_options)?;
     emit(&rendered, args.output.as_deref())?;
 
     if args.show_suppressed_context && !report.suppressed_context_findings.is_empty() {

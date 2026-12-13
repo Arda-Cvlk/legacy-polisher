@@ -38,6 +38,8 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Baselines so existing findings do not block CI, plus inline
   `lp-ignore` comments for individual call sites.
 - `--diff REV` to report only findings on lines changed since a Git revision.
+- Triage views: `--stats`, `--group-by`, and `--explain` for deciding what to
+  fix first, plus baseline owner, reason, and expiry metadata.
 - Context-aware analysis that suppresses findings it can prove safe, such as a
   `strcpy` from a string literal that fits the destination, without hiding
   anything uncertain. `--show-suppressed-context` lists what was suppressed.
@@ -182,6 +184,43 @@ legacy-polisher scan . --baseline .legacy-polisher-baseline.json
 Baseline entries are keyed by path, rule id, and whitespace-insensitive call
 text, so they survive line shifts and formatting changes. Commit the baseline
 file and refresh it when the accepted debt changes.
+
+Add audit metadata when you create a baseline:
+
+```sh
+legacy-polisher scan . --write-baseline .legacy-polisher-baseline.json \
+  --baseline-owner security-team \
+  --baseline-reason "Accepted legacy debt; tracked in SEC-42" \
+  --baseline-expires 2027-06-30
+```
+
+The owner, reason, and expiry date are copied into every entry and can be edited
+per entry in the JSON file. An entry stops suppressing findings after its
+`expires` date (UTC), so accepted debt returns to the report for review instead
+of staying hidden forever. The scan reports how many baseline entries expired.
+
+### Triage a large report
+
+Overview first, then detail:
+
+```sh
+# Severity, rule, and top-file breakdown
+legacy-polisher scan . --stats
+
+# Group findings by rule instead of by file
+legacy-polisher scan . --group-by rule
+
+# Explain the rules behind the findings
+legacy-polisher scan . --explain
+
+# Shareable triage report
+legacy-polisher scan . --stats --group-by directory --format markdown --output triage.md
+```
+
+`--group-by` accepts `file` (default), `rule`, `severity`, `directory`, or
+`cwe`. Grouping and explanations affect text and Markdown output; JSON always
+contains every finding and adds `statistics` and `rule_explanations` objects
+when those flags are used.
 
 ### Silence individual findings
 
@@ -377,6 +416,9 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--fail-on none\|low\|medium\|high\|critical` | Exit with status 1 at or above this severity. Default: `high` (or config). |
 | `--diff REV` | Report only findings that overlap lines changed since `REV`. Requires Git. |
 | `--show-suppressed-context` | List findings hidden by context-aware analysis on stderr, with the reason for each. |
+| `--group-by file\|rule\|severity\|directory\|cwe` | Group findings in text and Markdown reports. Default: `file`. |
+| `--stats` | Add a rule breakdown and top-file statistics to the report. |
+| `--explain` | Explain the rules behind the reported findings. |
 | `--quiet` | Suppress progress messages on stderr. |
 
 #### Performance options
@@ -391,6 +433,9 @@ legacy-polisher scan [PATH] [OPTIONS]
 | --- | --- |
 | `--baseline FILE` | Hide findings already recorded in `FILE`. |
 | `--write-baseline FILE` | Write the current findings to `FILE` as a new baseline. |
+| `--baseline-owner NAME` | Record an owner in every entry of a new baseline. Requires `--write-baseline`. |
+| `--baseline-reason TEXT` | Record a reason in every entry of a new baseline. Requires `--write-baseline`. |
+| `--baseline-expires DATE` | Record an expiry date (`YYYY-MM-DD`) in every entry of a new baseline. Requires `--write-baseline`. |
 
 #### Shim options
 
