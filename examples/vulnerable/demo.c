@@ -1,6 +1,33 @@
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+
+void variadic_scan(const char *text, va_list args)
+{
+    char small[32];
+
+    vscanf("%s", args);
+    vfscanf(stdin, "%s", args);
+    vsscanf(text, "%s", args);
+    wvsprintfA(small, "%s", args);
+    _vstprintf(small, "%s", args);
+}
+
+void windows_legacy(void)
+{
+    char small[8];
+    wchar_t wide[8];
+
+    lstrcpyA(small, "message");
+    lstrcatA(small, "!");
+    wsprintfA(small, "%s", "message");
+    _tcscpy(small, "message");
+    _tcscat(small, "!");
+    _stprintf(small, "%s", "message");
+    lstrcpyW(wide, L"message");
+}
 
 int main(void)
 {
@@ -25,6 +52,8 @@ int main(void)
     value = atoi(name);
     srand(1);
     printf("%d %d\n", value, rand());
+    srandom(1);
+    printf("%ld %f\n", random(), drand48());
 
     free(copy);
     return 0;

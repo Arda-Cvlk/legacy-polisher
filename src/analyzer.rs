@@ -143,6 +143,86 @@ pub const RULES: &[Rule] = &[
         shim: None,
     },
     Rule {
+        id: "unsafe-lstrcpy",
+        function: "lstrcpy",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "lstrcpy() copies an unbounded string and can overflow the destination buffer.",
+        suggestion: "Use StringCchCopyA/W or strcpy_s with an explicit destination size.",
+        replacement: "StringCchCopy",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-lstrcat",
+        function: "lstrcat",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "lstrcat() concatenates without a destination size limit.",
+        suggestion: "Use StringCchCatA/W or strcat_s with an explicit destination size.",
+        replacement: "StringCchCat",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-wsprintf",
+        function: "wsprintf",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "wsprintf() has no destination size limit.",
+        suggestion: "Use StringCchPrintfA/W or swprintf_s with an explicit destination size.",
+        replacement: "StringCchPrintf",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-wvsprintf",
+        function: "wvsprintf",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "wvsprintf() has no destination size limit.",
+        suggestion: "Use StringCchVPrintfA/W or vswprintf_s with an explicit destination size.",
+        replacement: "StringCchVPrintf",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-tcscpy",
+        function: "_tcscpy",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "_tcscpy() expands to an unbounded string copy.",
+        suggestion: "Use _tcscpy_s or StringCchCopy with an explicit destination size.",
+        replacement: "_tcscpy_s",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-tcscat",
+        function: "_tcscat",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "_tcscat() expands to an unbounded string concatenation.",
+        suggestion: "Use _tcscat_s or StringCchCat with an explicit destination size.",
+        replacement: "_tcscat_s",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-stprintf",
+        function: "_stprintf",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "_stprintf() expands to an unbounded formatted write.",
+        suggestion: "Use _stprintf_s or StringCchPrintf with an explicit destination size.",
+        replacement: "_stprintf_s",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-vstprintf",
+        function: "_vstprintf",
+        severity: Severity::Critical,
+        cwe: "CWE-120",
+        message: "_vstprintf() expands to an unbounded formatted write from a va_list.",
+        suggestion: "Use _vstprintf_s or StringCchVPrintf with an explicit destination size.",
+        replacement: "_vstprintf_s",
+        shim: None,
+    },
+    Rule {
         id: "unsafe-strncpy",
         function: "strncpy",
         severity: Severity::High,
@@ -188,6 +268,36 @@ pub const RULES: &[Rule] = &[
         severity: Severity::High,
         cwe: "CWE-20",
         message: "sscanf() conversions are unchecked and %s can overrun a fixed buffer.",
+        suggestion: "Parse with strtol()/strtod() and validate the end pointer and range.",
+        replacement: "strtol",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-vscanf",
+        function: "vscanf",
+        severity: Severity::High,
+        cwe: "CWE-20",
+        message: "vscanf() performs unchecked conversions from a va_list.",
+        suggestion: "Read with fgets() and parse with strtol()/strtod(), checking errors.",
+        replacement: "fgets",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-vfscanf",
+        function: "vfscanf",
+        severity: Severity::High,
+        cwe: "CWE-20",
+        message: "vfscanf() performs unchecked conversions from a va_list.",
+        suggestion: "Read with fgets() and parse with strtol()/strtod(), checking errors.",
+        replacement: "fgets",
+        shim: None,
+    },
+    Rule {
+        id: "unsafe-vsscanf",
+        function: "vsscanf",
+        severity: Severity::High,
+        cwe: "CWE-20",
+        message: "vsscanf() conversions are unchecked and %s can overrun a fixed buffer.",
         suggestion: "Parse with strtol()/strtod() and validate the end pointer and range.",
         replacement: "strtol",
         shim: None,
@@ -313,6 +423,36 @@ pub const RULES: &[Rule] = &[
         shim: None,
     },
     Rule {
+        id: "weak-random",
+        function: "random",
+        severity: Severity::Medium,
+        cwe: "CWE-338",
+        message: "random() is not suitable for security-sensitive randomness.",
+        suggestion: "Use getrandom() or arc4random_buf() for secrets; use a seeded PRNG only for simulations.",
+        replacement: "getrandom",
+        shim: None,
+    },
+    Rule {
+        id: "weak-srandom",
+        function: "srandom",
+        severity: Severity::Medium,
+        cwe: "CWE-338",
+        message: "srandom() seeds a predictable PRNG.",
+        suggestion: "Do not use srandom() for security; use getrandom() or arc4random_buf().",
+        replacement: "getrandom",
+        shim: None,
+    },
+    Rule {
+        id: "weak-drand48",
+        function: "drand48",
+        severity: Severity::Medium,
+        cwe: "CWE-338",
+        message: "drand48() is not suitable for security-sensitive randomness.",
+        suggestion: "Use getrandom() or arc4random_buf() for secrets; use a seeded PRNG only for simulations.",
+        replacement: "getrandom",
+        shim: None,
+    },
+    Rule {
         id: "unsafe-strtok",
         function: "strtok",
         severity: Severity::Medium,
@@ -408,7 +548,32 @@ pub fn rules() -> &'static [Rule] {
     RULES
 }
 
+/// Windows legacy APIs have ANSI and wide variants that share one rule.
+const WINDOWS_AW_BASES: &[&str] = &["lstrcpy", "lstrcat", "wsprintf", "wvsprintf"];
+
 pub fn rule_for(function: &str) -> Option<&'static Rule> {
+    if let Some(rule) = find_rule(function) {
+        return Some(rule);
+    }
+
+    let mut characters = function.char_indices();
+    let (index, last) = characters.next_back()?;
+    if !matches!(last, 'A' | 'W' | 'a' | 'w') {
+        return None;
+    }
+
+    let base = &function[..index];
+    if WINDOWS_AW_BASES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(base))
+    {
+        find_rule(base)
+    } else {
+        None
+    }
+}
+
+fn find_rule(function: &str) -> Option<&'static Rule> {
     RULES
         .iter()
         .find(|rule| rule.function.eq_ignore_ascii_case(function))
@@ -883,11 +1048,33 @@ fn push_children_respecting_preprocessor<'tree>(
     }
 }
 
+/// Rules whose names are common member or template names and must only match
+/// unqualified calls from C.
+const UNQUALIFIED_ONLY_RULES: &[&str] = &["weak-random", "weak-srandom", "weak-drand48"];
+
+/// Randomness APIs are lowercase C functions; `Random()` constructors and
+/// other mixed-case names are not the same API.
+const CASE_SENSITIVE_RULES: &[&str] = &[
+    "weak-rand",
+    "weak-srand",
+    "weak-random",
+    "weak-srandom",
+    "weak-drand48",
+];
+
 fn check_call(node: Node<'_>, path: &Path, source: &[u8], lines: &[&str]) -> Option<Finding> {
     let function_node = node.child_by_field_name("function")?;
     let raw_name = callee_name(function_node, source)?;
     let normalized = normalize_function_name(&raw_name);
     let rule = rule_for(&normalized)?;
+
+    if CASE_SENSITIVE_RULES.contains(&rule.id) && raw_name != rule.function {
+        return None;
+    }
+
+    if UNQUALIFIED_ONLY_RULES.contains(&rule.id) && function_node.kind() != "identifier" {
+        return None;
+    }
 
     let position = node.start_position();
     let line = position.row + 1;
@@ -1723,6 +1910,97 @@ mod tests {
     }
 
     #[test]
+    fn windows_ansi_and_wide_names_share_rules() {
+        assert_eq!(rule_for("lstrcpyA").unwrap().id, "unsafe-lstrcpy");
+        assert_eq!(rule_for("LSTRCPYW").unwrap().id, "unsafe-lstrcpy");
+        assert_eq!(rule_for("wsprintfW").unwrap().id, "unsafe-wsprintf");
+        assert_eq!(rule_for("wvsprintfA").unwrap().id, "unsafe-wvsprintf");
+        assert!(rule_for("lstrcpyn").is_none());
+        assert!(rule_for("myfuncA").is_none());
+    }
+
+    #[test]
+    fn common_random_names_require_unqualified_calls() {
+        let analysis = analyze_cpp_text(
+            r#"
+            void f() {
+                Random(1);
+                Rand(1);
+                random();
+                std::random(1);
+                internal::random(1);
+                obj.random();
+                ptr->random();
+                random<int>();
+            }
+            "#,
+        );
+
+        let findings: Vec<_> = analysis
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "weak-random")
+            .collect();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].function, "random");
+        assert!(!analysis
+            .findings
+            .iter()
+            .any(|finding| finding.rule_id == "weak-rand"));
+    }
+
+    #[test]
+    fn detects_variadic_scan_windows_and_randomness_rules() {
+        let analysis = analyze_text(
+            r#"
+            void f(va_list args, const char *text) {
+                vscanf("%s", args);
+                vfscanf(stdin, "%s", args);
+                vsscanf(text, "%s", args);
+                lstrcpyA(dst, src);
+                lstrcpyW(wdst, wsrc);
+                lstrcatA(dst, src);
+                wsprintfA(dst, "%s", src);
+                wvsprintfA(dst, "%s", args);
+                _tcscpy(dst, src);
+                _tcscat(dst, src);
+                _stprintf(dst, "%s", src);
+                _vstprintf(dst, "%s", args);
+                random();
+                srandom(1);
+                drand48();
+            }
+            "#,
+        );
+
+        assert_eq!(analysis.findings.len(), 15);
+        for rule_id in [
+            "unsafe-vscanf",
+            "unsafe-vfscanf",
+            "unsafe-vsscanf",
+            "unsafe-lstrcpy",
+            "unsafe-lstrcat",
+            "unsafe-wsprintf",
+            "unsafe-wvsprintf",
+            "unsafe-tcscpy",
+            "unsafe-tcscat",
+            "unsafe-stprintf",
+            "unsafe-vstprintf",
+            "weak-random",
+            "weak-srandom",
+            "weak-drand48",
+        ] {
+            assert!(
+                analysis
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == rule_id),
+                "missing {rule_id}"
+            );
+        }
+    }
+
+    #[test]
     fn strips_utf8_bom_before_parsing() {
         let source = b"\xEF\xBB\xBFint main(void) { return 0; }";
         assert_eq!(strip_utf8_bom(source), b"int main(void) { return 0; }");
@@ -1797,6 +2075,21 @@ mod tests {
         analyze_source(
             Path::new("demo.c"),
             Language::C,
+            source.as_bytes(),
+            AnalyzeOptions {
+                context_aware: true,
+                keep_suppressed_context: true,
+                jobs: 1,
+            },
+            &mut parser,
+        )
+    }
+
+    fn analyze_cpp_text(source: &str) -> SourceAnalysis {
+        let mut parser = Parser::new();
+        analyze_source(
+            Path::new("demo.cpp"),
+            Language::Cpp,
             source.as_bytes(),
             AnalyzeOptions {
                 context_aware: true,

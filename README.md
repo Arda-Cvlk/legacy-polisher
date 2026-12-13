@@ -30,8 +30,9 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Parallel file analysis (`--jobs N`), so large codebases finish quickly.
 - Recursive C/C++ source discovery with `walkdir`.
 - Tree-sitter parsing for C and C++.
-- Detection of 34 legacy APIs, including `strcpy`, `strcat`, `sprintf`, `gets`,
-  `strncpy`, `memcpy`, `scanf`, `atoi`, `system`, and `popen`.
+- Detection of 48 legacy APIs, including `strcpy`, `strcat`, `sprintf`, `gets`,
+  `strncpy`, `memcpy`, `scanf`, `atoi`, `system`, `popen`, Windows
+  `lstrcpy`/`wsprintf`, and variadic `vsscanf`.
 - Severity levels: critical, high, medium, and low.
 - CWE references and concrete replacement suggestions.
 - Text, JSON, Markdown, and SARIF 2.1.0 reports.
@@ -564,7 +565,12 @@ The rule database lives in `src/analyzer.rs`. Each rule contains:
 - An optional shim wrapper.
 
 The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
-`strcpy` all match the same rule.
+`strcpy` all match the same rule. Windows ANSI and wide variants such as
+`lstrcpyA` and `lstrcpyW` map to one base rule (`lstrcpy`).
+
+Variadic scanf functions (`vscanf`, `vfscanf`, `vsscanf`) are reported at the
+call site, but their destinations live in a `va_list`, so the analyzer cannot
+check their widths.
 
 ## Limitations
 
@@ -581,6 +587,9 @@ The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
   `asprintf`, and `getline` on platforms where they are missing. The generated
   code itself is portable C11.
 - Macro-generated call sites and function-pointer calls may not be detected.
+- The common-name rules `random`, `srandom`, and `drand48` match only
+  unqualified lowercase C calls. C++ names such as `std::random`, `Random()`,
+  and member functions named `random` are not reported.
 - The tool does not modify source files. It reports and generates a separate
   shim.
 

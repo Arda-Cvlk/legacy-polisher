@@ -72,7 +72,7 @@ jobs:
           none = json.load(open('diff-none.json'))['total_findings']
           changed = json.load(open('diff-all.json'))['total_findings']
           assert none == 0, none
-          assert changed == 14, changed
+          assert changed == 29, changed
           print('diff filter:', none, 'unchanged,', changed, 'changed')
           PY
 
@@ -81,7 +81,7 @@ jobs:
         run: |
           cargo run --quiet -- scan examples/vulnerable --diff HEAD --fail-on none --quiet --format json --output diff-none.json
           cargo run --quiet -- scan examples/vulnerable --diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 --fail-on none --quiet --format json --output diff-all.json
-          python -c "import json; a=json.load(open('diff-none.json'))['total_findings']; b=json.load(open('diff-all.json'))['total_findings']; assert (a,b)==(0,14), (a,b); print('diff filter:', a, 'unchanged,', b, 'changed')"
+          python -c "import json; a=json.load(open('diff-none.json'))['total_findings']; b=json.load(open('diff-all.json'))['total_findings']; assert (a,b)==(0,29), (a,b); print('diff filter:', a, 'unchanged,', b, 'changed')"
 
       - name: Check triage views (Unix)
         if: runner.os != 'Windows'
@@ -97,7 +97,7 @@ jobs:
           assert report['statistics']['files_with_findings'] == 3
           assert report['statistics']['by_rule'][0]['rule_id'] == 'unsafe-strcat'
           assert report['statistics']['by_rule'][0]['findings'] == 3
-          assert len(report['rule_explanations']) == 9
+          assert len(report['rule_explanations']) == 23
           print('triage views:', len(report['statistics']['by_rule']), 'rules')
           PY
 
@@ -117,8 +117,8 @@ jobs:
           import json
           report = json.load(open('baseline-active.json'))
           assert report['total_findings'] == 0, report['total_findings']
-          assert report['suppressed_baseline'] == 14, report['suppressed_baseline']
-          print('active baseline: 14 suppressed')
+          assert report['suppressed_baseline'] == 29, report['suppressed_baseline']
+          print('active baseline: 29 suppressed')
           PY
           python3 - <<'PY'
           import json
@@ -132,7 +132,7 @@ jobs:
           python3 - <<'PY'
           import json
           report = json.load(open('baseline-expired-report.json'))
-          assert report['total_findings'] == 14, report['total_findings']
+          assert report['total_findings'] == 29, report['total_findings']
           assert report['suppressed_baseline'] == 0, report['suppressed_baseline']
           print('expired baseline: findings returned')
           PY
