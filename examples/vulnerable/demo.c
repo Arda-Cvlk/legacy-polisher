@@ -4,6 +4,18 @@
 #include <string.h>
 #include <wchar.h>
 
+struct session {
+    char host[256];
+    char name[32];
+};
+
+static void configure(struct session *cfg)
+{
+    strcpy(cfg->host, "localhost");
+    strcpy(cfg->name, "demo");
+}
+
+
 void variadic_scan(const char *text, va_list args)
 {
     char small[32];

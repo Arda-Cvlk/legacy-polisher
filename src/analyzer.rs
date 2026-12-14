@@ -959,14 +959,14 @@ fn analyze_source(
     let mut findings = Vec::new();
     let mut suppressed_context = 0usize;
     let mut suppressed_context_findings = Vec::new();
-    let globals = collect_global_arrays(root, source);
+    let context = collect_file_context(root, source);
     let mut stack = vec![root];
 
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
             if let Some(finding) = check_call(node, path, source, &lines) {
                 let reason = if options.context_aware {
-                    static_safety(node, source, &finding.function, &globals)
+                    static_safety(node, source, &finding.function, &context)
                 } else {
                     None
                 };
@@ -1261,37 +1261,212 @@ struct ArrayInfo {
     char_like: bool,
 }
 
-/// File-scope arrays, visible inside every function unless shadowed.
-#[derive(Debug, Default)]
-struct GlobalArrays {
-    arrays: HashMap<String, Option<ArrayInfo>>,
+/// The declared type of an expression the pass can resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VarType {
+    /// A fixed-size array with a known or unknown element count.
+    Array(ArrayInfo),
+    /// A `struct`, `union`, or `class` value.
+    ///
+    /// `pointer` is true when the declaration is a pointer, which is required
+    /// to justify `->` member access instead of `.`.
+    Struct { tag: String, pointer: bool },
+    /// Any other declaration; it shadows outer names but cannot prove safety.
+    Other,
 }
 
-impl GlobalArrays {
-    fn get(&self, name: &str) -> Option<ArrayInfo> {
-        self.arrays.get(name).copied().flatten()
+/// File-scope declarations, visible inside every function unless shadowed.
+#[derive(Debug, Default)]
+struct GlobalDecls {
+    decls: HashMap<String, Option<VarType>>,
+}
+
+impl GlobalDecls {
+    fn get(&self, name: &str) -> Option<VarType> {
+        self.decls.get(name).and_then(|entry| entry.clone())
     }
 
-    fn insert(&mut self, name: String, info: ArrayInfo) {
-        match self.arrays.get(&name) {
+    fn insert(&mut self, name: String, info: VarType) {
+        match self.decls.get(&name) {
             None => {
-                self.arrays.insert(name, Some(info));
+                self.decls.insert(name, Some(info));
             }
             Some(Some(existing)) if *existing == info => {}
             _ => {
-                self.arrays.insert(name, None);
+                self.decls.insert(name, None);
             }
         }
     }
 }
 
-/// Index the direct declarations of the translation unit once per file.
-fn collect_global_arrays(root: Node<'_>, source: &[u8]) -> GlobalArrays {
-    let mut globals = GlobalArrays::default();
-    if root.kind() != "translation_unit" {
-        return globals;
+/// Struct, union, and class definitions keyed by tag or typedef alias.
+///
+/// Only array fields are recorded; any ambiguity poisons the entry so the pass
+/// never suppresses a finding based on conflicting definitions.
+#[derive(Debug, Default)]
+struct StructTable {
+    structs: HashMap<String, Option<HashMap<String, ArrayInfo>>>,
+}
+
+impl StructTable {
+    fn get(&self, tag: &str) -> Option<&HashMap<String, ArrayInfo>> {
+        self.structs.get(tag).and_then(|entry| entry.as_ref())
     }
 
+    fn insert(&mut self, tag: String, fields: HashMap<String, ArrayInfo>) {
+        match self.structs.get(&tag) {
+            None => {
+                self.structs.insert(tag, Some(fields));
+            }
+            Some(Some(existing)) if *existing == fields => {}
+            _ => {
+                self.structs.insert(tag, None);
+            }
+        }
+    }
+}
+
+/// Typedef aliases that name a struct, union, or class.
+#[derive(Debug, Default)]
+struct TypedefTable {
+    aliases: HashMap<String, Option<(String, bool)>>,
+}
+
+impl TypedefTable {
+    fn get(&self, name: &str) -> Option<(String, bool)> {
+        self.aliases.get(name).and_then(|entry| entry.clone())
+    }
+
+    fn insert(&mut self, alias: String, tag: String, pointer: bool) {
+        let value = (tag, pointer);
+        match self.aliases.get(&alias) {
+            None => {
+                self.aliases.insert(alias, Some(value));
+            }
+            Some(Some(existing)) if *existing == value => {}
+            _ => {
+                self.aliases.insert(alias, None);
+            }
+        }
+    }
+}
+
+/// Per-file type facts used by context-aware suppression.
+#[derive(Debug, Default)]
+struct FileContext {
+    globals: GlobalDecls,
+    structs: StructTable,
+    typedefs: TypedefTable,
+}
+
+/// Index struct definitions, typedef aliases, and file-scope declarations once.
+fn collect_file_context(root: Node<'_>, source: &[u8]) -> FileContext {
+    let mut context = FileContext::default();
+    if root.kind() != "translation_unit" {
+        return context;
+    }
+
+    collect_typedefs(root, source, &mut context.typedefs);
+    collect_struct_definitions(root, source, &mut context.structs);
+    collect_global_decls(root, source, &mut context);
+    context
+}
+
+/// Record typedef aliases that name a struct, union, or class.
+fn collect_typedefs(root: Node<'_>, source: &[u8], typedefs: &mut TypedefTable) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "type_definition" {
+            if let Some(type_node) = node.child_by_field_name("type") {
+                if matches!(
+                    type_node.kind(),
+                    "struct_specifier" | "union_specifier" | "class_specifier"
+                ) {
+                    if let Some(declarator) = node.child_by_field_name("declarator") {
+                        if let Some(alias) = declarator_name(declarator, source) {
+                            let tag = type_node
+                                .child_by_field_name("name")
+                                .and_then(|name| node_text(name, source))
+                                .unwrap_or_else(|| anonymous_typedef_tag(&alias));
+                            typedefs.insert(alias, tag, declarator_has_pointer(declarator));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
+/// Record the array fields of every struct, union, and class definition.
+fn collect_struct_definitions(root: Node<'_>, source: &[u8], structs: &mut StructTable) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "struct_specifier" | "union_specifier" | "class_specifier"
+        ) {
+            if let Some(body) = node.child_by_field_name("body") {
+                let tag = node
+                    .child_by_field_name("name")
+                    .and_then(|name| node_text(name, source))
+                    .or_else(|| {
+                        // An anonymous definition is named by its typedef alias.
+                        node.parent()
+                            .filter(|parent| parent.kind() == "type_definition")
+                            .and_then(|parent| parent.child_by_field_name("declarator"))
+                            .and_then(|declarator| declarator_name(declarator, source))
+                            .map(|alias| anonymous_typedef_tag(&alias))
+                    });
+
+                if let Some(tag) = tag {
+                    structs.insert(tag, struct_fields(body, source));
+                }
+            }
+        }
+
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
+/// Internal tag for an anonymous struct named only by a typedef alias.
+fn anonymous_typedef_tag(alias: &str) -> String {
+    format!("@{alias}")
+}
+
+/// Collect the fixed-size array fields declared directly in a struct body.
+fn struct_fields(body: Node<'_>, source: &[u8]) -> HashMap<String, ArrayInfo> {
+    let mut fields = HashMap::new();
+    let mut cursor = body.walk();
+    for child in body.named_children(&mut cursor) {
+        if child.kind() != "field_declaration" {
+            continue;
+        }
+        let Some(type_node) = child.child_by_field_name("type") else {
+            continue;
+        };
+        let char_like = is_char_type(&node_text(type_node, source).unwrap_or_default());
+        let type_id = type_node.id();
+
+        let mut inner = child.walk();
+        for declarator in child.named_children(&mut inner) {
+            if declarator.id() == type_id {
+                continue;
+            }
+            if let Some((name, info)) = array_declaration(declarator, source, char_like) {
+                fields.insert(name, info);
+            }
+        }
+    }
+
+    fields
+}
+
+/// Index the direct declarations of the translation unit once per file.
+fn collect_global_decls(root: Node<'_>, source: &[u8], context: &mut FileContext) {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.kind() != "declaration" {
@@ -1309,12 +1484,78 @@ fn collect_global_arrays(root: Node<'_>, source: &[u8]) -> GlobalArrays {
                 continue;
             }
             if let Some((name, info)) = array_declaration(declarator, source, char_like) {
-                globals.insert(name, info);
+                context.globals.insert(name, VarType::Array(info));
+                continue;
+            }
+            if let Some(name) = declarator_name(declarator, source) {
+                let info = declared_var_type(type_node, declarator, source, context);
+                context.globals.insert(name, info);
             }
         }
     }
+}
 
-    globals
+/// Resolve a declaration to an array or struct type when the base type is known.
+fn declared_var_type(
+    type_node: Node<'_>,
+    declarator: Node<'_>,
+    source: &[u8],
+    context: &FileContext,
+) -> VarType {
+    let pointer = declarator_has_pointer(declarator);
+    let type_text = node_text(type_node, source).unwrap_or_default();
+
+    let tag = match type_node.kind() {
+        "struct_specifier" | "union_specifier" | "class_specifier" => type_node
+            .child_by_field_name("name")
+            .and_then(|name| node_text(name, source)),
+        "type_identifier" | "identifier" => {
+            let name = type_text.trim();
+            if name.is_empty() {
+                None
+            } else if let Some((tag, alias_pointer)) = context.typedefs.get(name) {
+                return VarType::Struct {
+                    tag,
+                    pointer: pointer || alias_pointer,
+                };
+            } else if context.structs.get(name).is_some() {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    match tag {
+        Some(tag) => VarType::Struct { tag, pointer },
+        None => VarType::Other,
+    }
+}
+
+/// Whether a declarator introduces a pointer before its identifier.
+fn declarator_has_pointer(node: Node<'_>) -> bool {
+    let mut current = if node.kind() == "init_declarator" {
+        node.child_by_field_name("declarator").unwrap_or(node)
+    } else {
+        node
+    };
+
+    loop {
+        match current.kind() {
+            "pointer_declarator" => return true,
+            "array_declarator" | "parenthesized_declarator" | "function_declarator" => {
+                let Some(next) = current
+                    .child_by_field_name("declarator")
+                    .or_else(|| current.named_child(0))
+                else {
+                    return false;
+                };
+                current = next;
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Return a reason string when the call is provably safe for its destination.
@@ -1327,7 +1568,7 @@ fn static_safety(
     node: Node<'_>,
     source: &[u8],
     function: &str,
-    globals: &GlobalArrays,
+    context: &FileContext,
 ) -> Option<&'static str> {
     let args = call_arguments(node);
 
@@ -1336,7 +1577,7 @@ fn static_safety(
             let [dst, src] = args.as_slice() else {
                 return None;
             };
-            let info = resolve_array(node, *dst, source, globals)?;
+            let info = resolve_place(node, *dst, source, context)?;
             if !info.char_like {
                 return None;
             }
@@ -1348,20 +1589,20 @@ fn static_safety(
             let [dst, _src, count] = args.as_slice() else {
                 return None;
             };
-            let dst_name = argument_identifier(*dst, source)?;
-            // Resolving the name proves the destination is a fixed-size array,
-            // not a pointer with an unknown pointee.
-            resolve_array(node, *dst, source, globals)?;
-            let count = node_text(*count, source)?;
-            sizeof_operand_matches(&count, &dst_name)
+            let dst_text = destination_text(*dst, source)?;
+            // Resolving the destination proves it is a fixed-size array, not a
+            // pointer with an unknown pointee.
+            resolve_place(node, *dst, source, context)?;
+            let count_text = node_text(*count, source)?;
+            sizeof_operand_matches(&count_text, &dst_text)
                 .then_some("copy size is sizeof the destination array")
         }
         "strncpy" => {
             let [dst, src, count] = args.as_slice() else {
                 return None;
             };
-            let dst_name = argument_identifier(*dst, source)?;
-            let info = resolve_array(node, *dst, source, globals)?;
+            let dst_text = destination_text(*dst, source)?;
+            let info = resolve_place(node, *dst, source, context)?;
             if !info.char_like {
                 return None;
             }
@@ -1369,7 +1610,7 @@ fn static_safety(
             let length = string_literal_len(*src, source)? + 1;
             let count_text = node_text(*count, source)?;
             let count = parse_count(&count_text)
-                .or_else(|| sizeof_operand_matches(&count_text, &dst_name).then_some(capacity))?;
+                .or_else(|| sizeof_operand_matches(&count_text, &dst_text).then_some(capacity))?;
 
             (length <= count && count <= capacity)
                 .then_some("string literal is NUL-terminated within the destination")
@@ -1385,7 +1626,7 @@ fn static_safety(
             }
 
             for (spec, target) in specs.iter().zip(targets) {
-                let info = resolve_array(node, *target, source, globals)?;
+                let info = resolve_place(node, *target, source, context)?;
                 if !info.char_like {
                     return None;
                 }
@@ -1416,55 +1657,224 @@ fn call_arguments<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
     list.named_children(&mut cursor).collect()
 }
 
-/// Return the identifier text of an argument, unwrapping parentheses.
-fn argument_identifier(node: Node<'_>, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "identifier" => node_text(node, source),
-        "parenthesized_expression" => node
-            .named_child(0)
-            .and_then(|child| argument_identifier(child, source)),
+/// Return the text of an expression with all whitespace removed.
+///
+/// This makes `sizeof p->buf`, `sizeof(p->buf)`, and the destination argument
+/// comparable without depending on formatting.
+fn compact_expression(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let text = node_text(node, source)?;
+    Some(
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect(),
+    )
+}
+
+/// The object text written by a destination argument, ignoring `&` and
+/// parentheses so it can be compared with a `sizeof` operand.
+fn destination_text(argument: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = argument;
+    loop {
+        match current.kind() {
+            "parenthesized_expression" => current = current.named_child(0)?,
+            "pointer_expression" if pointer_operator(current, source).as_deref() == Some("&") => {
+                current = current
+                    .child_by_field_name("argument")
+                    .or_else(|| current.named_child(0))?;
+            }
+            _ => break,
+        }
+    }
+    compact_expression(current, source)
+}
+
+/// Resolve a destination argument to a visible array declaration.
+///
+/// Member expressions (`p->buf`, `req.name`, `this->buf`) resolve through the
+/// declared type of their base when that type is defined in the same file.
+fn resolve_place(
+    call: Node<'_>,
+    argument: Node<'_>,
+    source: &[u8],
+    context: &FileContext,
+) -> Option<ArrayInfo> {
+    let mut current = argument;
+    loop {
+        match current.kind() {
+            "parenthesized_expression" => {
+                current = current.named_child(0)?;
+            }
+            "pointer_expression" if pointer_operator(current, source).as_deref() == Some("&") => {
+                // `&array` names the same destination object as `array`.
+                current = current
+                    .child_by_field_name("argument")
+                    .or_else(|| current.named_child(0))?;
+            }
+            _ => break,
+        }
+    }
+
+    match resolve_expr_type(call, current, source, context)? {
+        VarType::Array(info) => Some(info),
         _ => None,
     }
 }
 
-/// Resolve an argument expression to a visible array declaration.
-fn resolve_array(
+/// Resolve the declared type of an expression when it is a simple identifier,
+/// a `this` reference, or a single-level member access.
+fn resolve_expr_type(
     call: Node<'_>,
-    argument: Node<'_>,
+    node: Node<'_>,
     source: &[u8],
-    globals: &GlobalArrays,
-) -> Option<ArrayInfo> {
-    let name = argument_identifier(argument, source)?;
-    visible_array(call, &name, source, globals)
+    context: &FileContext,
+) -> Option<VarType> {
+    match node.kind() {
+        "identifier" => {
+            let name = node_text(node, source)?;
+            visible_type(call, &name, source, context)
+        }
+        "parenthesized_expression" => {
+            let inner = node.named_child(0)?;
+            resolve_expr_type(call, inner, source, context)
+        }
+        "field_expression" => resolve_field_type(call, node, source, context),
+        "this" => {
+            let tag = enclosing_class_tag(call, source)?;
+            Some(VarType::Struct { tag, pointer: true })
+        }
+        _ => None,
+    }
 }
 
-/// Find the array declaration visible for `name` at `call`, respecting lexical
-/// blocks and declaration order.
+/// Resolve a `base->field` or `base.field` expression through the base type.
+fn resolve_field_type(
+    call: Node<'_>,
+    node: Node<'_>,
+    source: &[u8],
+    context: &FileContext,
+) -> Option<VarType> {
+    let argument = node.child_by_field_name("argument")?;
+    let field = node
+        .child_by_field_name("field")
+        .and_then(|field| node_text(field, source))?;
+    let operator = field_operator(node, source)?;
+
+    let (tag, pointer) = match resolve_expr_type(call, argument, source, context)? {
+        VarType::Struct { tag, pointer } => (tag, pointer),
+        _ => return None,
+    };
+
+    // `->` requires a pointer base and `.` requires a value base. Reject the
+    // other combination instead of guessing through an implicit conversion.
+    let wants_pointer = operator == "->";
+    if wants_pointer != pointer {
+        return None;
+    }
+
+    context
+        .structs
+        .get(&tag)?
+        .get(&field)
+        .copied()
+        .map(VarType::Array)
+}
+
+/// The `.` or `->` operator of a field expression.
+fn field_operator(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if let Some(operator) = node
+        .child_by_field_name("operator")
+        .and_then(|operator| node_text(operator, source))
+    {
+        return Some(operator);
+    }
+
+    let text = compact_expression(node, source)?;
+    if text.contains("->") {
+        Some("->".to_string())
+    } else if text.contains('.') {
+        Some(".".to_string())
+    } else {
+        None
+    }
+}
+
+/// The unary `&` or `*` operator of a pointer expression.
+fn pointer_operator(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if let Some(operator) = node
+        .child_by_field_name("operator")
+        .and_then(|operator| node_text(operator, source))
+    {
+        return Some(operator);
+    }
+
+    let text = node_text(node, source)?;
+    match text.trim_start().chars().next() {
+        Some('&') => Some("&".to_string()),
+        Some('*') => Some("*".to_string()),
+        _ => None,
+    }
+}
+
+/// The name of the nearest enclosing class or struct definition.
+fn enclosing_class_tag(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            if let Some(name) = parent
+                .child_by_field_name("name")
+                .and_then(|name| node_text(name, source))
+            {
+                return Some(name);
+            }
+            if let Some(alias) = parent
+                .parent()
+                .filter(|grandparent| grandparent.kind() == "type_definition")
+                .and_then(|grandparent| grandparent.child_by_field_name("declarator"))
+                .and_then(|declarator| declarator_name(declarator, source))
+            {
+                return Some(anonymous_typedef_tag(&alias));
+            }
+        }
+        current = parent.parent();
+    }
+
+    None
+}
+
+/// Find the declaration visible for `name` at `call`, respecting lexical blocks
+/// and declaration order.
 ///
 /// The lookup walks outward from the call and inspects only the direct
 /// declarations of each enclosing block. Any nearer declaration of the same
-/// name, even a pointer, shadows the ones outside it and disables suppression.
-fn visible_array(
+/// name, even one this pass cannot type, shadows the ones outside it and
+/// disables suppression.
+fn visible_type(
     call: Node<'_>,
     name: &str,
     source: &[u8],
-    globals: &GlobalArrays,
-) -> Option<ArrayInfo> {
+    context: &FileContext,
+) -> Option<VarType> {
     let mut current = call;
     while let Some(parent) = current.parent() {
         match parent.kind() {
-            "compound_statement" => match block_lookup(parent, name, call.start_byte(), source) {
-                Some(Some(info)) => return Some(info),
-                Some(None) => return None,
-                None => {}
-            },
-            "function_definition" => {
-                if parameter_declares(parent, name, source) {
-                    return None;
+            "compound_statement" => {
+                match block_lookup(parent, name, call.start_byte(), source, context) {
+                    Some(Some(info)) => return Some(info),
+                    Some(None) => return None,
+                    None => {}
                 }
-                return globals.get(name);
             }
-            // Captures may copy or alias an array in ways this pass cannot
+            "function_definition" => {
+                return match parameter_lookup(parent, name, source, context) {
+                    Some(Some(info)) => Some(info),
+                    Some(None) => None,
+                    None => context.globals.get(name),
+                };
+            }
+            // Captures may copy or alias an object in ways this pass cannot
             // prove, so calls inside lambdas are never suppressed.
             "lambda_expression" => return None,
             _ => {}
@@ -1472,27 +1882,28 @@ fn visible_array(
         current = parent;
     }
 
-    globals.get(name)
+    context.globals.get(name)
 }
 
 /// Look up `name` in a block's direct declarations.
 ///
 /// `None` means the block does not declare the name before the call.
-/// `Some(Some(info))` is a fixed-size array and `Some(None)` is any other
-/// declaration (a pointer, scalar, and so on) that shadows outer scopes.
+/// `Some(Some(info))` is the resolved type and `Some(None)` is a declaration
+/// this pass cannot type; both shadow outer scopes.
 fn block_lookup(
     block: Node<'_>,
     name: &str,
     before_byte: usize,
     source: &[u8],
-) -> Option<Option<ArrayInfo>> {
+    context: &FileContext,
+) -> Option<Option<VarType>> {
     let mut found = None;
     let mut cursor = block.walk();
     for child in block.named_children(&mut cursor) {
         if child.kind() != "declaration" || child.start_byte() >= before_byte {
             continue;
         }
-        if let Some(result) = declaration_lookup(child, name, source) {
+        if let Some(result) = declaration_lookup(child, name, source, context) {
             // Later declarations are closer to the call and win.
             found = Some(result);
         }
@@ -1502,7 +1913,12 @@ fn block_lookup(
 }
 
 /// Resolve `name` within a single declaration statement.
-fn declaration_lookup(node: Node<'_>, name: &str, source: &[u8]) -> Option<Option<ArrayInfo>> {
+fn declaration_lookup(
+    node: Node<'_>,
+    name: &str,
+    source: &[u8],
+    context: &FileContext,
+) -> Option<Option<VarType>> {
     let type_node = node.child_by_field_name("type")?;
     let char_like = is_char_type(&node_text(type_node, source).unwrap_or_default());
     let type_id = type_node.id();
@@ -1512,36 +1928,54 @@ fn declaration_lookup(node: Node<'_>, name: &str, source: &[u8]) -> Option<Optio
         if child.id() == type_id || declarator_name(child, source).as_deref() != Some(name) {
             continue;
         }
-        let info = array_declaration(child, source, char_like)
-            .and_then(|(declared, info)| (declared == name).then_some(info));
-        return Some(info);
+        if let Some((declared, info)) = array_declaration(child, source, char_like) {
+            if declared == name {
+                return Some(Some(VarType::Array(info)));
+            }
+        }
+        return Some(Some(declared_var_type(type_node, child, source, context)));
     }
 
     None
 }
 
-/// Whether a function parameter shadows `name`.
-fn parameter_declares(function: Node<'_>, name: &str, source: &[u8]) -> bool {
-    let Some(parameters) = function
+/// Resolve a function parameter that shadows `name`.
+///
+/// Array parameters decay to pointers, so they resolve to [`VarType::Other`]
+/// and never justify an array-based suppression.
+fn parameter_lookup(
+    function: Node<'_>,
+    name: &str,
+    source: &[u8],
+    context: &FileContext,
+) -> Option<Option<VarType>> {
+    let parameters = function
         .child_by_field_name("declarator")
-        .and_then(|declarator| first_of_kind(declarator, "parameter_list"))
-    else {
-        return false;
-    };
+        .and_then(|declarator| first_of_kind(declarator, "parameter_list"))?;
 
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
         if child.kind() != "parameter_declaration" {
             continue;
         }
-        if let Some(declarator) = child.child_by_field_name("declarator") {
-            if declarator_name(declarator, source).as_deref() == Some(name) {
-                return true;
-            }
+        let Some(declarator) = child.child_by_field_name("declarator") else {
+            continue;
+        };
+        if declarator_name(declarator, source).as_deref() != Some(name) {
+            continue;
         }
+        if first_of_kind(declarator, "array_declarator").is_some() {
+            return Some(Some(VarType::Other));
+        }
+        let Some(type_node) = child.child_by_field_name("type") else {
+            return Some(None);
+        };
+        return Some(Some(declared_var_type(
+            type_node, declarator, source, context,
+        )));
     }
 
-    false
+    None
 }
 
 /// Depth-first search for the first descendant of `kind`.
@@ -1572,12 +2006,17 @@ fn declarator_name(node: Node<'_>, source: &[u8]) -> Option<String> {
 
     loop {
         match current.kind() {
-            "array_declarator" | "pointer_declarator" | "parenthesized_declarator" => {
+            "array_declarator"
+            | "pointer_declarator"
+            | "parenthesized_declarator"
+            | "function_declarator" => {
                 current = current
                     .child_by_field_name("declarator")
                     .or_else(|| current.named_child(0))?;
             }
-            "identifier" => return node_text(current, source),
+            "identifier" | "field_identifier" | "type_identifier" => {
+                return node_text(current, source);
+            }
             _ => return None,
         }
     }
@@ -1609,7 +2048,7 @@ fn array_declaration(
     }
 
     let name_node = current.child_by_field_name("declarator")?;
-    if name_node.kind() != "identifier" {
+    if !matches!(name_node.kind(), "identifier" | "field_identifier") {
         return None;
     }
     let name = node_text(name_node, source)?;
@@ -1682,7 +2121,12 @@ fn sizeof_operand_matches(text: &str, name: &str) -> bool {
         rest
     };
 
-    operand == name
+    let compact = |text: &str| -> String {
+        text.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    };
+    compact(operand) == compact(name)
 }
 
 /// Parse a small non-negative integer literal, allowing `u`/`l` suffixes.
@@ -2249,10 +2693,177 @@ mod tests {
     }
 
     #[test]
-    fn member_arrays_are_not_resolved() {
+    fn resolves_member_arrays_through_parameters() {
         let analysis = analyze_text(
             r#"struct s { char buf[16]; };
-               void f(struct s *p, char *src) { memcpy(p->buf, src, sizeof p->buf); }"#,
+               void f(struct s *p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_member_arrays_through_values_and_globals() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               struct s global;
+               void f(void) { strcpy(global.buf, "short"); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_typedef_and_anonymous_struct_members() {
+        let analysis = analyze_text(
+            r#"typedef struct { char host[256]; } config_t;
+               void f(config_t *cfg) { strcpy(cfg->host, "localhost"); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_memcpy_member_sizeof() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               void f(struct s *p, char *src) { memcpy(p->buf, src, sizeof(p->buf)); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_memcpy_member_address_sizeof() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               void f(struct s *p, char *src) { memcpy(&p->buf, src, sizeof p->buf); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_scanf_into_member_arrays() {
+        let analysis = analyze_text(
+            r#"struct s { char name[8]; };
+               void f(struct s *p) { scanf("%4s", p->name); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn resolves_union_member_arrays() {
+        let analysis = analyze_text(
+            r#"union u { char buf[16]; int code; };
+               void f(union u *p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert!(analysis.findings.is_empty());
+        assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    #[test]
+    fn keeps_member_calls_when_the_literal_does_not_fit() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[4]; };
+               void f(struct s *p) { strcpy(p->buf, "abcdef"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.suppressed_context, 0);
+    }
+
+    #[test]
+    fn keeps_member_calls_without_a_same_file_definition() {
+        // The struct is only forward-declared, so its fields are unknown.
+        let analysis = analyze_text(
+            r#"struct s;
+               void f(struct s *p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_member_calls_when_the_field_is_not_an_array() {
+        let analysis = analyze_text(
+            r#"struct s { char *buf; };
+               void f(struct s *p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_member_calls_with_the_wrong_access_operator() {
+        // `p` is a value but is accessed with `->`; do not guess.
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               void f(struct s p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_member_calls_with_unknown_sizes() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[SIZE]; };
+               void f(struct s *p) { strcpy(p->buf, "short"); }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn poisons_conflicting_struct_definitions() {
+        let analysis = analyze_text(
+            r#"
+            void a(void) {
+                struct s { char buf[16]; };
+                struct s *p;
+                strcpy(p->buf, "short");
+            }
+            void b(void) { struct s { char buf[2]; }; }
+            "#,
+        );
+
+        // Conflicting definitions disable suppression instead of picking one.
+        assert_eq!(analysis.findings.len(), 1);
+    }
+
+    #[test]
+    fn keeps_member_calls_through_casts_and_nested_chains() {
+        let analysis = analyze_text(
+            r#"struct inner { char buf[16]; };
+               struct outer { struct inner in; };
+               void f(struct outer *o, void *raw) {
+                   strcpy(((struct inner *)raw)->buf, "short");
+                   strcpy(o->in.buf, "short");
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+    }
+
+    #[test]
+    fn shadows_struct_parameters_with_inner_pointer_declarations() {
+        let analysis = analyze_text(
+            r#"struct s { char buf[16]; };
+               void f(struct s *p) {
+                   {
+                       char *p;
+                       strcpy(p->buf, "short");
+                   }
+               }"#,
         );
 
         assert_eq!(analysis.findings.len(), 1);
@@ -2423,5 +3034,23 @@ mod tests {
                 .map(|file| (&file.path, file.findings))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn resolves_explicit_this_member_arrays_only() {
+        let analysis = analyze_cpp_text(
+            r#"class box {
+               public:
+                   char buf[16];
+                   void set() {
+                       strcpy(buf, "short");
+                       strcpy(this->buf, "tiny");
+                   }
+               };"#,
+        );
+
+        // Implicit member access is not resolved; explicit `this->` is.
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(analysis.suppressed_context, 1);
     }
 }

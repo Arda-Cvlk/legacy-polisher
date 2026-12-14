@@ -42,8 +42,9 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Triage views: `--stats`, `--group-by`, and `--explain` for deciding what to
   fix first, plus baseline owner, reason, and expiry metadata.
 - Context-aware analysis that suppresses findings it can prove safe, such as a
-  `strcpy` from a string literal that fits the destination, without hiding
-  anything uncertain. `--show-suppressed-context` lists what was suppressed.
+  `strcpy` from a string literal that fits a local array or a struct member
+  array defined in the same file, without hiding anything uncertain.
+  `--show-suppressed-context` lists what was suppressed.
 - `#if 0` branches are skipped, so dead code no longer produces findings.
 - Optional `.legacy-polisher.toml` configuration for rule severity, disabled
   rules, and path excludes.
@@ -286,18 +287,25 @@ suppresses a finding only when safety is provable from the call site:
 
 - `strcpy(dst, "literal")` where the literal, including its terminator, fits the
   declared destination array.
-- `memcpy(dst, src, sizeof dst)` bounded by the size of the destination array.
+- `memcpy(dst, src, sizeof dst)` bounded by the size of the destination object.
 - `strncpy(dst, "literal", n)` where the literal is fully copied and terminated
   within the destination.
 - `scanf("%4s", dst)` where every conversion has an explicit width that fits the
   destination. Numeric conversions and unbounded `%s` keep the finding.
 
-Pointer destinations, member arrays, variable-length arrays, unknown sizes, and
-anything the parser cannot resolve keep the finding. A nearer declaration of the
-same name, including a pointer or a function parameter, also keeps it, so a
-shadowed array can never make an unsafe call look safe. The analysis is local on
-purpose: it never assumes facts that are not visible in the file. Because a
-suppression can hide a real defect, it is never silent:
+`dst` may also be a member expression such as `cfg->host` or `req.name`. The
+analyzer resolves it only when the base variable's struct, union, class, or
+typedef is defined in the same file and the field is a fixed-size array. It also
+resolves explicit `this->buf` access in non-template C++ classes.
+
+Pointer destinations, member arrays whose type is defined in another file, fields
+sized by a macro, variable-length arrays, unknown sizes, and anything the parser
+cannot resolve keep the finding. Nested chains such as `a.b.c` and casts are not
+resolved either. A nearer declaration of the same name, including a pointer or a
+function parameter, also keeps it, so a shadowed array can never make an unsafe
+call look safe. The analysis is local on purpose: it never assumes facts that are
+not visible in the file. Because a suppression can hide a real defect, it is
+never silent:
 
 ```sh
 legacy-polisher scan . --show-suppressed-context
@@ -568,6 +576,11 @@ The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
 `strcpy` all match the same rule. Windows ANSI and wide variants such as
 `lstrcpyA` and `lstrcpyW` map to one base rule (`lstrcpy`).
 
+Context-aware suppression resolves `p->field`, `obj.field`, and `this->field`
+through struct, union, class, and typedef definitions in the same file. Only
+single-level member access is resolved; nested chains, casts, and inherited or
+externally defined fields are not.
+
 Variadic scanf functions (`vscanf`, `vfscanf`, `vsscanf`) are reported at the
 call site, but their destinations live in a `va_list`, so the analyzer cannot
 check their widths.
@@ -582,7 +595,12 @@ check their widths.
 - Source files are parsed as UTF-8. A UTF-8 BOM is accepted; UTF-16 files are
   reported and skipped.
 - Parsing is parallel, but analysis is local to each file: the tool does not
-  follow types or symbols across translation units.
+  follow types or symbols across translation units. Struct and class member
+  suppression therefore only sees definitions in the same file, and fields whose
+  size comes from a macro or another header remain unresolved.
+- Member suppression resolves one level of `p->field` or `obj.field`. Nested
+  chains such as `a.b.c`, casts, and C++ implicit member access (a plain `buf`
+  inside a method) keep the finding.
 - The compatibility helpers recreate POSIX-style APIs such as `strlcpy`,
   `asprintf`, and `getline` on platforms where they are missing. The generated
   code itself is portable C11.
