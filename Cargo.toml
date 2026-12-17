@@ -1,6 +1,6 @@
 [package]
 name = "legacy-polisher"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.90"
 description = "Scan legacy C/C++ code for unsafe APIs, suggest modern fixes, and generate a compatibility shim."

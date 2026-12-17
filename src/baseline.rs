@@ -327,6 +327,7 @@ mod tests {
             shim: Some("lp_strcpy".to_string()),
             snippet: "strcpy(dst, src);".to_string(),
             call: call.to_string(),
+            auto_fix: None,
         }
     }
 

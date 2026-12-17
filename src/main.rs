@@ -8,6 +8,7 @@
 mod analyzer;
 mod baseline;
 mod config;
+mod fixer;
 mod gitdiff;
 mod reporter;
 mod sarif;
@@ -270,6 +271,10 @@ struct ScanArgs {
     )]
     fail_on: Option<FailOn>,
 
+    /// Apply safe automatic fixes to reported findings in place.
+    #[arg(long, help_heading = "Fix options")]
+    fix: bool,
+
     /// Only report findings on lines changed since REV (requires Git).
     #[arg(long, value_name = "REV", help_heading = "Report options")]
     diff: Option<String>,
@@ -365,7 +370,7 @@ struct ScanArgs {
     #[arg(long, help_heading = "Shim options")]
     force: bool,
 
-    /// Print planned shim files without writing them.
+    /// Print planned shim files or source fixes without writing them.
     #[arg(long, help_heading = "Shim options")]
     dry_run: bool,
 }
@@ -404,8 +409,8 @@ fn run() -> Result<i32> {
 fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
     validate_discovery(&args.discovery)?;
 
-    if args.dry_run && !args.shim && args.shim_dir.is_none() {
-        bail!("--dry-run requires --shim or --shim-dir");
+    if args.dry_run && !args.fix && !args.shim && args.shim_dir.is_none() {
+        bail!("--dry-run requires --fix, --shim, or --shim-dir");
     }
 
     if let Some(0) = args.jobs {
@@ -424,26 +429,6 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         eprintln!("{} {}", "Scanning".cyan().bold(), args.path.display());
     }
 
-    let scan_options = args.discovery.to_scan_options(args.path.clone());
-    let scan_result = scanner::scan(&scan_options)?;
-
-    if !args.quiet {
-        eprintln!(
-            "Parsing {} source file(s) with tree-sitter...",
-            scan_result.files.len()
-        );
-    }
-
-    let mut report = analyzer::analyze(
-        scan_result,
-        analyzer::AnalyzeOptions {
-            context_aware: config.context_aware,
-            keep_suppressed_context: args.show_suppressed_context,
-            jobs: args.jobs.unwrap_or(0),
-        },
-    )?;
-    config.apply(&mut report);
-
     let min_severity = args
         .min_severity
         .map(Severity::from)
@@ -454,71 +439,59 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         .or_else(|| config.fail_on.as_deref().and_then(FailOn::parse))
         .unwrap_or(FailOn::High);
 
-    if let Some(path) = &args.write_baseline {
-        let metadata = baseline::BaselineMetadata {
-            owner: args.baseline_owner.clone(),
-            reason: args.baseline_reason.clone(),
-            expires: args.baseline_expires.clone(),
-        };
-        let snapshot = baseline::build(&report.findings, &report.root, &metadata);
-        baseline::save(path, &snapshot)?;
-        if !args.quiet {
+    let scan_options = args.discovery.to_scan_options(args.path.clone());
+    let mut pass = execute_pass(&args, &config, &scan_options, true)?;
+
+    if args.fix {
+        let outcome = fixer::apply(&pass.report.findings, min_severity, args.dry_run)?;
+        print_fix_outcome(&outcome, args.dry_run, args.quiet);
+        if !args.dry_run && outcome.applied > 0 {
+            if !args.quiet {
+                eprintln!("{}", "Re-scanning after fixes...".cyan().bold());
+            }
+            pass = execute_pass(&args, &config, &scan_options, false)?;
+        }
+    }
+
+    if !args.quiet {
+        if let (Some(path), Some(entries)) = (&args.write_baseline, pass.baseline_entries) {
             eprintln!(
                 "{} {} finding(s) to {}",
                 "Baseline written:".green().bold(),
-                snapshot.entries.len(),
+                entries,
                 path.display()
             );
         }
-    }
-
-    if let Some(path) = &args.baseline {
-        let snapshot = baseline::load(path)?;
-        let outcome = baseline::suppress(&mut report, &snapshot);
-        if !args.quiet {
+        if let Some(path) = &args.baseline {
             eprintln!(
                 "{} {} finding(s) via {}",
                 "Baseline suppressed:".yellow().bold(),
-                outcome.suppressed,
+                pass.baseline_suppressed,
                 path.display()
             );
-            if outcome.expired > 0 {
+            if pass.baseline_expired > 0 {
                 eprintln!(
                     "{} {} expired entr{} ignored; refresh the baseline to review them.",
                     "Baseline expired:".yellow().bold(),
-                    outcome.expired,
-                    if outcome.expired == 1 { "y" } else { "ies" }
+                    pass.baseline_expired,
+                    if pass.baseline_expired == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    }
                 );
             }
         }
-    }
-
-    if let Some(revision) = &args.diff {
-        if !report.findings.is_empty() {
-            let paths: Vec<PathBuf> = report
-                .findings
-                .iter()
-                .map(|finding| finding.path.clone())
-                .collect();
-            let filter = gitdiff::DiffFilter::new(&args.path, revision, &paths)?;
-
-            let before = report.findings.len();
-            report
-                .findings
-                .retain(|finding| filter.includes(&finding.path, finding.line, finding.end_line));
-            let removed = before - report.findings.len();
-            analyzer::recompute_stats(&mut report);
-
-            if !args.quiet {
-                eprintln!(
-                    "{} {} finding(s) outside changed lines",
-                    "Diff filtered:".yellow().bold(),
-                    removed
-                );
-            }
+        if let Some(removed) = pass.diff_removed {
+            eprintln!(
+                "{} {} finding(s) outside changed lines",
+                "Diff filtered:".yellow().bold(),
+                removed
+            );
         }
     }
 
+    let report = pass.report;
     let report_color = if args.output.is_some() {
         false
     } else {
@@ -594,6 +567,156 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
     }
 
     Ok(0)
+}
+
+struct PassResult {
+    report: analyzer::AnalysisReport,
+    baseline_entries: Option<usize>,
+    baseline_suppressed: usize,
+    baseline_expired: usize,
+    diff_removed: Option<usize>,
+}
+
+/// Scan, analyze, and apply all report filters once without printing progress.
+fn execute_pass(
+    args: &ScanArgs,
+    config: &config::Config,
+    scan_options: &scanner::ScanOptions,
+    announce_parsing: bool,
+) -> Result<PassResult> {
+    let scan_result = scanner::scan(scan_options)?;
+    if announce_parsing && !args.quiet {
+        eprintln!(
+            "Parsing {} source file(s) with tree-sitter...",
+            scan_result.files.len()
+        );
+    }
+
+    let mut report = analyzer::analyze(
+        scan_result,
+        analyzer::AnalyzeOptions {
+            context_aware: config.context_aware,
+            keep_suppressed_context: args.show_suppressed_context,
+            jobs: args.jobs.unwrap_or(0),
+        },
+    )?;
+    config.apply(&mut report);
+
+    let mut baseline_entries = None;
+    if let Some(path) = &args.write_baseline {
+        let metadata = baseline::BaselineMetadata {
+            owner: args.baseline_owner.clone(),
+            reason: args.baseline_reason.clone(),
+            expires: args.baseline_expires.clone(),
+        };
+        let snapshot = baseline::build(&report.findings, &report.root, &metadata);
+        baseline::save(path, &snapshot)?;
+        baseline_entries = Some(snapshot.entries.len());
+    }
+
+    let mut baseline_suppressed = 0;
+    let mut baseline_expired = 0;
+    if let Some(path) = &args.baseline {
+        let snapshot = baseline::load(path)?;
+        let outcome = baseline::suppress(&mut report, &snapshot);
+        baseline_suppressed = outcome.suppressed;
+        baseline_expired = outcome.expired;
+    }
+
+    let mut diff_removed = None;
+    if let Some(revision) = &args.diff {
+        if !report.findings.is_empty() {
+            let paths: Vec<PathBuf> = report
+                .findings
+                .iter()
+                .map(|finding| finding.path.clone())
+                .collect();
+            let filter = gitdiff::DiffFilter::new(&args.path, revision, &paths)?;
+
+            let before = report.findings.len();
+            report
+                .findings
+                .retain(|finding| filter.includes(&finding.path, finding.line, finding.end_line));
+            let removed = before - report.findings.len();
+            analyzer::recompute_stats(&mut report);
+            diff_removed = Some(removed);
+        }
+    }
+
+    Ok(PassResult {
+        report,
+        baseline_entries,
+        baseline_suppressed,
+        baseline_expired,
+        diff_removed,
+    })
+}
+
+fn print_fix_outcome(outcome: &fixer::FixOutcome, dry_run: bool, quiet: bool) {
+    if quiet {
+        return;
+    }
+
+    if dry_run {
+        if outcome.planned == 0 {
+            eprintln!(
+                "{} no safe automatic fixes are available.",
+                "Fix preview:".yellow().bold()
+            );
+            return;
+        }
+        eprintln!(
+            "{} {} finding(s) in {} file(s):",
+            "Fix preview:".yellow().bold(),
+            outcome.planned,
+            outcome.files
+        );
+        for preview in &outcome.previews {
+            eprintln!(
+                "  {}:{}  {}  {} -> {}",
+                preview.path.display(),
+                preview.line,
+                preview.rule_id,
+                preview.before,
+                preview.after
+            );
+        }
+        if outcome.skipped_overlaps > 0 {
+            eprintln!(
+                "  {} overlapping call(s) will be left for a later run",
+                outcome.skipped_overlaps
+            );
+        }
+        return;
+    }
+
+    if outcome.applied == 0 {
+        eprintln!(
+            "{} no safe automatic fixes were applied.",
+            "Fix:".cyan().bold()
+        );
+        return;
+    }
+
+    eprintln!(
+        "{} {} finding(s) in {} file(s).",
+        "Fixed:".green().bold(),
+        outcome.applied,
+        outcome.files
+    );
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for preview in &outcome.previews {
+        *counts.entry(preview.rule_id.as_str()).or_insert(0) += 1;
+    }
+    for (rule, count) in counts {
+        eprintln!("  {rule}: {count}");
+    }
+    if outcome.skipped_overlaps > 0 {
+        eprintln!(
+            "  {} overlapping call(s) were left for a later run",
+            outcome.skipped_overlaps
+        );
+    }
 }
 
 fn run_rules(args: RulesArgs, color_mode: ColorMode) -> Result<i32> {

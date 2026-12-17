@@ -7,8 +7,9 @@ tree-sitter to find unsafe API calls, reports a severity and CWE reference for
 each finding, suggests modern replacements, and can generate a small checked
 compatibility shim for old software running on modern systems.
 
-The tool is intentionally conservative: it reports risky call sites for review
-instead of rewriting source files automatically.
+The tool is intentionally conservative: by default it reports risky call sites
+for review. Optional `--fix` rewrites only calls it can prove safe and bounded;
+everything else stays a finding.
 
 ## Status
 
@@ -39,6 +40,9 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 - Baselines so existing findings do not block CI, plus inline
   `lp-ignore` comments for individual call sites.
 - `--diff REV` to report only findings on lines changed since a Git revision.
+- Optional `--fix` for safe mechanical rewrites of `sprintf`, `vsprintf`,
+  `strcpy`, `stpcpy`, and `getwd` calls when the destination is a resolved
+  fixed-size array. `--fix --dry-run` previews the edits without writing.
 - Triage views: `--stats`, `--group-by`, and `--explain` for deciding what to
   fix first, plus baseline owner, reason, and expiry metadata.
 - Context-aware analysis that suppresses findings it can prove safe, such as a
@@ -143,6 +147,13 @@ Report only findings on lines changed since a branch:
 
 ```sh
 cargo run -- scan . --diff origin/main
+```
+
+Preview safe automatic fixes, then apply them:
+
+```sh
+cargo run -- scan . --fix --dry-run
+cargo run -- scan . --fix
 ```
 
 Generate a compatibility shim in `legacy-shim/`:
@@ -278,6 +289,56 @@ changed. Findings outside the repository are ignored.
 diff filter then narrows the rest to changed lines. For pull requests, `--diff`
 is usually stronger on its own because it also hides new findings in code the
 pull request did not touch.
+
+### Apply safe automatic fixes
+
+`--fix` rewrites a small set of calls only when the analyzer can prove the
+destination is a fixed-size character array and the replacement is mechanical:
+
+| Rule | Rewrite |
+| --- | --- |
+| `unsafe-sprintf` | `sprintf(dst, fmt, ...)` → `snprintf(dst, sizeof dst, fmt, ...)` |
+| `unsafe-vsprintf` | `vsprintf(dst, fmt, ap)` → `vsnprintf(dst, sizeof dst, fmt, ap)` |
+| `unsafe-strcpy` | `strcpy(dst, src)` → `snprintf(dst, sizeof dst, "%s", src)` |
+| `unsafe-stpcpy` | `stpcpy(dst, src)` → `snprintf(dst, sizeof dst, "%s", src)` |
+| `unsafe-getwd` | `getwd(dst)` → `getcwd(dst, sizeof dst)` |
+
+The other 43 rules remain suggestions for manual review. `--fix` never touches
+findings suppressed by context-aware analysis, inline `lp-ignore` comments,
+configuration, a baseline, or `--diff`, and it only selects findings at or above
+the effective `--min-severity`.
+
+A rewrite is offered only when all of these hold:
+
+- The destination resolves to a fixed-size `char` array in the same file, written
+  as a plain identifier or one-level member expression (`buf`, `p->buf`,
+  `obj.buf`, or `this->buf`). Pointers, unknown or macro sizes, casts, `&`, and
+  nested chains are skipped.
+- The call is a direct free-function call. Member calls such as `obj.sprintf`,
+  function-pointer calls, templates, and calls inside macro definitions are
+  skipped. `std::` and `::` qualifications are preserved.
+- For the four copy/format rules, the call result is discarded. `getwd` may use
+  its result because `getcwd` returns the same type.
+- The file already includes `<stdio.h>` or `<cstdio>` when the rewrite
+  introduces `snprintf`, `vsnprintf`, or `getcwd`. Includes are never added
+  automatically.
+- The file parsed without errors.
+
+Edits preserve the rest of the file byte for byte, including line endings and
+formatting. If calls overlap, the inner call is fixed first and the outer call
+is left for a later run. After writing fixes, the scan runs again and reports
+the remaining findings with updated positions and exit status.
+
+Use `--dry-run` to preview without writing:
+
+```sh
+legacy-polisher scan . --fix --dry-run
+```
+
+The normal report still shows the current findings, while stderr lists each
+planned rewrite and the total. Without `--dry-run`, the stderr summary reports
+the fixed count and rules touched; `--quiet` suppresses it. JSON, Markdown, and
+SARIF output describe the remaining findings after the fixes.
 
 ### Context-aware analysis
 
@@ -446,6 +507,12 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--baseline-reason TEXT` | Record a reason in every entry of a new baseline. Requires `--write-baseline`. |
 | `--baseline-expires DATE` | Record an expiry date (`YYYY-MM-DD`) in every entry of a new baseline. Requires `--write-baseline`. |
 
+#### Fix options
+
+| Option | Description |
+| --- | --- |
+| `--fix` | Apply safe automatic fixes to reported findings in place, then rescan. |
+
 #### Shim options
 
 | Option | Description |
@@ -455,7 +522,7 @@ legacy-polisher scan [PATH] [OPTIONS]
 | `--prefix PREFIX` | Symbol prefix for generated functions. Default: `lp`. |
 | `--no-compat` | Omit legacy compatibility helpers. |
 | `--force` | Overwrite existing shim files. |
-| `--dry-run` | Print planned shim files without writing them. Requires `--shim` or `--shim-dir`. |
+| `--dry-run` | Print planned shim files or source fixes without writing them. Requires `--fix`, `--shim`, or `--shim-dir`. |
 
 #### Discovery options (advanced)
 
@@ -471,6 +538,8 @@ legacy-polisher scan [PATH] [OPTIONS]
 
 `--min-severity` controls which findings appear in the report. `--fail-on`
 controls the process exit status and always considers the full finding set.
+For `--fix`, findings below `--min-severity` are neither rewritten nor counted
+as candidates.
 
 ### Shim generation
 
@@ -510,6 +579,7 @@ and optional shim wrapper.
 | `src/main.rs` | CLI definition, command orchestration, exit codes, and output. |
 | `src/scanner.rs` | Source discovery, extension filtering, and ignore rules. |
 | `src/analyzer.rs` | Tree-sitter parsing, call-site matching, rule database, and report model. |
+| `src/fixer.rs` | Safe in-place fix planning, previews, and file writes. |
 | `src/config.rs` | `.legacy-polisher.toml` parsing and rule/path configuration. |
 | `src/baseline.rs` | Baseline fingerprints and suppression of accepted findings. |
 | `src/shim_generator.rs` | Checked wrappers and compatibility shim generation. |
@@ -608,8 +678,10 @@ check their widths.
 - The common-name rules `random`, `srandom`, and `drand48` match only
   unqualified lowercase C calls. C++ names such as `std::random`, `Random()`,
   and member functions named `random` are not reported.
-- The tool does not modify source files. It reports and generates a separate
-  shim.
+- The tool does not modify source files unless `--fix` is passed. `--fix` covers
+  only the five mechanical rules above; other findings remain review prompts,
+  and it never adds includes or rewrites pointers, unknown or macro sizes,
+  member calls, used return values (except `getwd`), or files with parse errors.
 
 ## Development
 

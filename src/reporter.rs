@@ -1026,6 +1026,7 @@ mod tests {
             shim: None,
             snippet: format!("{function}(a, b);"),
             call: format!("{function}(a, b)"),
+            auto_fix: None,
         }
     }
 

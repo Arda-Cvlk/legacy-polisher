@@ -579,6 +579,14 @@ fn find_rule(function: &str) -> Option<&'static Rule> {
         .find(|rule| rule.function.eq_ignore_ascii_case(function))
 }
 
+/// A mechanical source edit that resolves one finding in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutoFix {
+    pub(crate) start_byte: usize,
+    pub(crate) end_byte: usize,
+    pub(crate) replacement: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub path: PathBuf,
@@ -601,6 +609,9 @@ pub struct Finding {
     pub shim: Option<String>,
     pub snippet: String,
     pub call: String,
+    /// Safe in-place rewrite for this finding, when one is provable.
+    #[serde(skip)]
+    pub(crate) auto_fix: Option<AutoFix>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -964,7 +975,7 @@ fn analyze_source(
 
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
-            if let Some(finding) = check_call(node, path, source, &lines) {
+            if let Some(mut finding) = check_call(node, path, source, &lines) {
                 let reason = if options.context_aware {
                     static_safety(node, source, &finding.function, &context)
                 } else {
@@ -977,6 +988,9 @@ fn analyze_source(
                         suppressed_context_findings.push(ContextSuppression { finding, reason });
                     }
                 } else {
+                    if !has_parse_errors {
+                        finding.auto_fix = suggest_auto_fix(node, source, &finding, &context);
+                    }
                     findings.push(finding);
                 }
             }
@@ -1108,6 +1122,7 @@ fn check_call(node: Node<'_>, path: &Path, source: &[u8], lines: &[&str]) -> Opt
         shim: rule.shim.map(str::to_string),
         snippet,
         call,
+        auto_fix: None,
     })
 }
 
@@ -1357,6 +1372,8 @@ struct FileContext {
     globals: GlobalDecls,
     structs: StructTable,
     typedefs: TypedefTable,
+    /// Whether `<stdio.h>` or `<cstdio>` is included in this file.
+    has_stdio: bool,
 }
 
 /// Index struct definitions, typedef aliases, and file-scope declarations once.
@@ -1369,7 +1386,27 @@ fn collect_file_context(root: Node<'_>, source: &[u8]) -> FileContext {
     collect_typedefs(root, source, &mut context.typedefs);
     collect_struct_definitions(root, source, &mut context.structs);
     collect_global_decls(root, source, &mut context);
+    context.has_stdio = has_stdio_include(root, source);
     context
+}
+
+/// Whether the file text includes `<stdio.h>` or `<cstdio>` anywhere.
+fn has_stdio_include(root: Node<'_>, source: &[u8]) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "preproc_include" {
+            if let Some(path) = node.child_by_field_name("path") {
+                if let Some(text) = node_text(path, source) {
+                    if text == "<stdio.h>" || text == "<cstdio>" {
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
 }
 
 /// Record typedef aliases that name a struct, union, or class.
@@ -1639,6 +1676,209 @@ fn static_safety(
         }
         _ => None,
     }
+}
+
+/// The shape of a rule that has a safe mechanical rewrite.
+struct FixSpec {
+    function: &'static str,
+    replacement: &'static str,
+    needs_stdio: bool,
+    discard_result: bool,
+    exact_args: Option<usize>,
+}
+
+fn fix_spec(rule_id: &str) -> Option<FixSpec> {
+    match rule_id {
+        "unsafe-sprintf" => Some(FixSpec {
+            function: "sprintf",
+            replacement: "snprintf",
+            needs_stdio: true,
+            discard_result: true,
+            exact_args: None,
+        }),
+        "unsafe-vsprintf" => Some(FixSpec {
+            function: "vsprintf",
+            replacement: "vsnprintf",
+            needs_stdio: true,
+            discard_result: true,
+            exact_args: Some(3),
+        }),
+        "unsafe-strcpy" => Some(FixSpec {
+            function: "strcpy",
+            replacement: "snprintf",
+            needs_stdio: true,
+            discard_result: true,
+            exact_args: Some(2),
+        }),
+        "unsafe-stpcpy" => Some(FixSpec {
+            function: "stpcpy",
+            replacement: "snprintf",
+            needs_stdio: true,
+            discard_result: true,
+            exact_args: Some(2),
+        }),
+        "unsafe-getwd" => Some(FixSpec {
+            function: "getwd",
+            replacement: "getcwd",
+            needs_stdio: false,
+            discard_result: false,
+            exact_args: Some(1),
+        }),
+        _ => None,
+    }
+}
+
+/// Build a safe in-place rewrite for one call, when the rule supports it.
+///
+/// The rewrite is only offered when the destination is provably a fixed-size
+/// character array, the call is a direct free-function call whose result may be
+/// replaced, and any newly required header is already included.
+fn suggest_auto_fix(
+    call: Node<'_>,
+    source: &[u8],
+    finding: &Finding,
+    context: &FileContext,
+) -> Option<AutoFix> {
+    let spec = fix_spec(&finding.rule_id)?;
+    if spec.needs_stdio && !context.has_stdio {
+        return None;
+    }
+
+    let function_node = call.child_by_field_name("function")?;
+    let name_node = free_function_name_node(function_node, source)?;
+    if node_text(name_node, source)?.as_str() != spec.function {
+        return None;
+    }
+
+    if inside_macro_definition(call) {
+        return None;
+    }
+
+    if spec.discard_result
+        && call.parent().map(|parent| parent.kind()) != Some("expression_statement")
+    {
+        return None;
+    }
+
+    let args = call_arguments(call);
+    let arity_ok = spec
+        .exact_args
+        .map_or(args.len() >= 2, |required| args.len() == required);
+    if !arity_ok {
+        return None;
+    }
+
+    let dst = *args.first()?;
+    let dst_text = auto_fix_destination(call, dst, source, context)?;
+
+    let call_text = call.utf8_text(source).ok()?;
+    let call_start = call.start_byte();
+    let name_start = name_node.start_byte().checked_sub(call_start)?;
+    let name_end = name_node.end_byte().checked_sub(call_start)?;
+    if name_start > name_end || name_end > call_text.len() {
+        return None;
+    }
+
+    let mut edits: Vec<(usize, usize, String)> =
+        vec![(name_start, name_end, spec.replacement.to_string())];
+
+    let dst_end = dst.end_byte().checked_sub(call_start)?;
+    if dst_end > call_text.len() {
+        return None;
+    }
+    edits.push((dst_end, dst_end, format!(", sizeof {dst_text}")));
+
+    if matches!(finding.rule_id.as_str(), "unsafe-strcpy" | "unsafe-stpcpy") {
+        let src = args.get(1)?;
+        let src_start = src.start_byte().checked_sub(call_start)?;
+        if src_start > call_text.len() {
+            return None;
+        }
+        edits.push((src_start, src_start, "\"%s\", ".to_string()));
+    }
+
+    // Apply right-to-left so earlier byte offsets stay valid.
+    edits.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    let mut replacement = call_text.to_string();
+    for (start, end, text) in edits {
+        if start > end || end > replacement.len() {
+            return None;
+        }
+        replacement.replace_range(start..end, &text);
+    }
+
+    Some(AutoFix {
+        start_byte: call_start,
+        end_byte: call.end_byte(),
+        replacement,
+    })
+}
+
+/// The final identifier of a direct free-function callee.
+///
+/// Member calls, function-pointer expressions, templates, and arbitrary scope
+/// chains are rejected. Unqualified names, `std::name`, and `::name` are kept.
+fn free_function_name_node<'tree>(function: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    match function.kind() {
+        "identifier" => Some(function),
+        "qualified_identifier" => {
+            let name = function.child_by_field_name("name")?;
+            if name.kind() != "identifier" {
+                return None;
+            }
+            match function.child_by_field_name("scope") {
+                Some(scope) => (node_text(scope, source)?.as_str() == "std").then_some(name),
+                None => node_text(function, source)?
+                    .starts_with("::")
+                    .then_some(name),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `node` is part of a preprocessor macro definition.
+fn inside_macro_definition(node: Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "preproc_def" | "preproc_function_def" | "preproc_arg"
+        ) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
+}
+
+/// Return the destination text when an argument is a simple, resolved
+/// fixed-size character array.
+fn auto_fix_destination(
+    call: Node<'_>,
+    argument: Node<'_>,
+    source: &[u8],
+    context: &FileContext,
+) -> Option<String> {
+    match argument.kind() {
+        "identifier" => {}
+        "field_expression" => {
+            let base = argument.child_by_field_name("argument")?;
+            if !matches!(base.kind(), "identifier" | "this") {
+                return None;
+            }
+            argument.child_by_field_name("field")?;
+            field_operator(argument, source)?;
+        }
+        _ => return None,
+    }
+
+    let info = resolve_place(call, argument, source, context)?;
+    if !info.char_like || info.elements.is_none() {
+        return None;
+    }
+
+    compact_expression(argument, source)
 }
 
 /// A parsed `scanf` conversion that writes into a character buffer.
@@ -2476,6 +2716,7 @@ mod tests {
             shim: None,
             snippet: String::new(),
             call: String::new(),
+            auto_fix: None,
         }
     }
 
@@ -3052,5 +3293,192 @@ mod tests {
         // Implicit member access is not resolved; explicit `this->` is.
         assert_eq!(analysis.findings.len(), 1);
         assert_eq!(analysis.suppressed_context, 1);
+    }
+
+    fn fix_text(analysis: &SourceAnalysis, index: usize) -> Option<&str> {
+        analysis.findings[index]
+            .auto_fix
+            .as_ref()
+            .map(|fix| fix.replacement.as_str())
+    }
+
+    #[test]
+    fn auto_fix_rewrites_sprintf_and_vsprintf() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               #include <stdarg.h>
+               void f(va_list ap) {
+                   char buf[16];
+                   sprintf(buf, "%d", 1);
+                   vsprintf(buf, "%s", ap);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+        assert_eq!(
+            fix_text(&analysis, 0),
+            Some(r#"snprintf(buf, sizeof buf, "%d", 1)"#)
+        );
+        assert_eq!(
+            fix_text(&analysis, 1),
+            Some(r#"vsnprintf(buf, sizeof buf, "%s", ap)"#)
+        );
+    }
+
+    #[test]
+    fn auto_fix_rewrites_strcpy_and_stpcpy() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               void f(const char *s) {
+                   char buf[16];
+                   strcpy(buf, s);
+                   stpcpy(buf, s);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+        assert_eq!(
+            fix_text(&analysis, 0),
+            Some(r#"snprintf(buf, sizeof buf, "%s", s)"#)
+        );
+        assert_eq!(
+            fix_text(&analysis, 1),
+            Some(r#"snprintf(buf, sizeof buf, "%s", s)"#)
+        );
+    }
+
+    #[test]
+    fn auto_fix_rewrites_member_destination_and_getwd() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               #include <unistd.h>
+               struct s { char host[32]; };
+               void f(struct s *p, const char *src) {
+                   strcpy(p->host, src);
+                   getwd(p->host);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+        assert_eq!(
+            fix_text(&analysis, 0),
+            Some(r#"snprintf(p->host, sizeof p->host, "%s", src)"#)
+        );
+        assert_eq!(
+            fix_text(&analysis, 1),
+            Some("getcwd(p->host, sizeof p->host)")
+        );
+    }
+
+    #[test]
+    fn auto_fix_preserves_std_qualification() {
+        let analysis = analyze_cpp_text(
+            r#"#include <cstdio>
+               void f(const char *s) {
+                   char buf[16];
+                   std::sprintf(buf, "%s", s);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 1);
+        assert_eq!(
+            fix_text(&analysis, 0),
+            Some(r#"std::snprintf(buf, sizeof buf, "%s", s)"#)
+        );
+    }
+
+    #[test]
+    fn auto_fix_skips_used_results() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               void f(const char *s) {
+                   char buf[16];
+                   int n = sprintf(buf, "%d", 1);
+                   char *p = strcpy(buf, s);
+                   if (sprintf(buf, "%s", s)) {}
+                   (void)n;
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 3);
+        assert!(analysis
+            .findings
+            .iter()
+            .all(|finding| finding.auto_fix.is_none()));
+    }
+
+    #[test]
+    fn auto_fix_requires_stdio_include() {
+        let analysis = analyze_text(
+            r#"void f(const char *s) {
+                   char buf[16];
+                   strcpy(buf, s);
+                   sprintf(buf, "%s", s);
+                   getwd(buf);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 3);
+        assert!(fix_text(&analysis, 0).is_none());
+        assert!(fix_text(&analysis, 1).is_none());
+        // getwd does not introduce a stdio call.
+        assert_eq!(fix_text(&analysis, 2), Some("getcwd(buf, sizeof buf)"));
+    }
+
+    #[test]
+    fn auto_fix_skips_pointer_and_unknown_size_destinations() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               #define SIZE 16
+               struct s { char macro[SIZE]; };
+               void f(char *ptr, struct s *p, const char *src) {
+                   strcpy(ptr, src);
+                   strcpy(p->macro, src);
+               }"#,
+        );
+
+        assert_eq!(analysis.findings.len(), 2);
+        assert!(analysis
+            .findings
+            .iter()
+            .all(|finding| finding.auto_fix.is_none()));
+    }
+
+    #[test]
+    fn auto_fix_skips_member_calls_and_other_rules() {
+        let analysis = analyze_cpp_text(
+            r#"#include <cstdio>
+               struct box {
+                   char buf[16];
+                   void set(const char *s) {
+                       this->sprintf(buf, "%s", s);
+                       strcat(buf, s);
+                       gets(buf);
+                   }
+               };"#,
+        );
+
+        assert!(analysis.findings.len() >= 3);
+        assert!(analysis
+            .findings
+            .iter()
+            .all(|finding| finding.auto_fix.is_none()));
+    }
+
+    #[test]
+    fn auto_fix_skips_files_with_parse_errors() {
+        let analysis = analyze_text(
+            r#"#include <stdio.h>
+               void f(const char *s) {
+                   char buf[16];
+                   strcpy(buf, s);
+               "#,
+        );
+
+        assert!(!analysis.findings.is_empty());
+        assert!(analysis
+            .findings
+            .iter()
+            .all(|finding| finding.auto_fix.is_none()));
     }
 }
