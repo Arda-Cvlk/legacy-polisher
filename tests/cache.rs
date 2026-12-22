@@ -558,7 +558,11 @@ void f(const char *src) {
         .expect("run legacy-polisher");
     assert_eq!(relative.status.code(), Some(0), "{}", stderr(&relative));
     assert!(stderr(&relative).contains("Cache: 0 hit(s), 1 miss(es)"));
-    assert_eq!(json_report(&relative)["findings"][0]["path"], "src/demo.c");
+    let relative_file = Path::new("src").join("demo.c");
+    assert_eq!(
+        json_report(&relative)["findings"][0]["path"].as_str(),
+        relative_file.to_str()
+    );
 
     let absolute_src = dir.join("src");
     let cache_arg = cache.to_str().expect("utf-8 cache path");
