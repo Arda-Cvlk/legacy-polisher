@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
+use crate::cache::Cache;
 use crate::scanner::{Language, ScanResult, SkippedFile, SourceFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -580,7 +581,7 @@ fn find_rule(function: &str) -> Option<&'static Rule> {
 }
 
 /// A mechanical source edit that resolves one finding in place.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AutoFix {
     pub(crate) start_byte: usize,
     pub(crate) end_byte: usize,
@@ -721,7 +722,7 @@ struct SourceAnalysis {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSuppression {
     pub finding: Finding,
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -743,7 +744,23 @@ impl Default for AnalyzeOptions {
     }
 }
 
+/// Result of one analysis pass, including cache hit counts.
+pub struct AnalyzeOutcome {
+    pub report: AnalysisReport,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+#[cfg(test)]
 pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisReport> {
+    Ok(analyze_with_cache(scan, options, None)?.report)
+}
+
+pub fn analyze_with_cache(
+    scan: ScanResult,
+    options: AnalyzeOptions,
+    cache: Option<&mut Cache>,
+) -> Result<AnalyzeOutcome> {
     let started = Instant::now();
 
     let mut builder = rayon::ThreadPoolBuilder::new();
@@ -752,16 +769,45 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
     }
     let pool = builder.build().context("failed to start worker threads")?;
 
+    let cache_enabled = cache.is_some();
     // `collect` preserves file order, so the report is deterministic even
     // though files are parsed concurrently.
-    let outcomes: Vec<FileOutcome> = pool.install(|| {
-        scan.files
-            .par_iter()
-            .map_init(Parser::new, |parser, source_file| {
-                analyze_file(source_file, options, parser)
-            })
-            .collect()
-    });
+    let outcomes: Vec<AnalyzedFile> = {
+        let cache_ref = cache.as_deref();
+        pool.install(|| {
+            scan.files
+                .par_iter()
+                .map_init(Parser::new, |parser, source_file| {
+                    analyze_file(source_file, options, parser, cache_ref)
+                })
+                .collect()
+        })
+    };
+
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    if cache_enabled {
+        for analyzed in &outcomes {
+            if analyzed.cache_hit {
+                cache_hits += 1;
+            } else {
+                cache_misses += 1;
+            }
+        }
+    }
+    if let Some(cache) = cache {
+        for analyzed in &outcomes {
+            if let Some(pending) = &analyzed.pending_cache {
+                cache.insert(
+                    &pending.path,
+                    pending.content_hash.clone(),
+                    pending.source_language,
+                    options.context_aware,
+                    &analyzed.outcome,
+                );
+            }
+        }
+    }
 
     let mut file_reports = Vec::with_capacity(outcomes.len());
     let mut findings = Vec::new();
@@ -771,11 +817,14 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
     let mut suppressed_context = 0usize;
     let mut suppressed_context_findings = Vec::new();
 
-    for outcome in outcomes {
+    for analyzed in outcomes {
+        let outcome = analyzed.outcome;
         bytes_scanned += outcome.bytes_scanned;
         suppressed_inline += outcome.suppressed_inline;
         suppressed_context += outcome.suppressed_context;
-        suppressed_context_findings.extend(outcome.suppressed_context_findings);
+        if options.keep_suppressed_context {
+            suppressed_context_findings.extend(outcome.suppressed_context_findings);
+        }
         diagnostics.extend(outcome.diagnostics);
         findings.extend(outcome.findings);
         if let Some(file) = outcome.file {
@@ -806,35 +855,51 @@ pub fn analyze(scan: ScanResult, options: AnalyzeOptions) -> Result<AnalysisRepo
         bytes_scanned,
     );
 
-    Ok(AnalysisReport {
-        root: scan.root,
-        generated_at_unix: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0),
-        duration_ms: started.elapsed().as_millis() as u64,
-        files: file_reports,
-        findings,
-        diagnostics,
-        skipped: scan.skipped,
-        stats,
-        suppressed_inline,
-        suppressed_context,
-        suppressed_config: 0,
-        suppressed_baseline: 0,
-        suppressed_context_findings,
+    Ok(AnalyzeOutcome {
+        report: AnalysisReport {
+            root: scan.root,
+            generated_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            duration_ms: started.elapsed().as_millis() as u64,
+            files: file_reports,
+            findings,
+            diagnostics,
+            skipped: scan.skipped,
+            stats,
+            suppressed_inline,
+            suppressed_context,
+            suppressed_config: 0,
+            suppressed_baseline: 0,
+            suppressed_context_findings,
+        },
+        cache_hits,
+        cache_misses,
     })
 }
 
 /// Per-file analysis result, produced independently by one worker.
-struct FileOutcome {
-    file: Option<FileReport>,
-    findings: Vec<Finding>,
-    diagnostics: Vec<Diagnostic>,
-    suppressed_inline: usize,
-    suppressed_context: usize,
-    suppressed_context_findings: Vec<ContextSuppression>,
-    bytes_scanned: u64,
+pub(crate) struct FileOutcome {
+    pub(crate) file: Option<FileReport>,
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) suppressed_inline: usize,
+    pub(crate) suppressed_context: usize,
+    pub(crate) suppressed_context_findings: Vec<ContextSuppression>,
+    pub(crate) bytes_scanned: u64,
+}
+
+struct PendingCache {
+    path: PathBuf,
+    content_hash: String,
+    source_language: Language,
+}
+
+struct AnalyzedFile {
+    outcome: FileOutcome,
+    cache_hit: bool,
+    pending_cache: Option<PendingCache>,
 }
 
 impl FileOutcome {
@@ -860,20 +925,41 @@ fn analyze_file(
     source_file: &SourceFile,
     options: AnalyzeOptions,
     parser: &mut Parser,
-) -> FileOutcome {
+    cache: Option<&Cache>,
+) -> AnalyzedFile {
     let path = &source_file.path;
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
-            return FileOutcome::diagnostic(path, format!("failed to read file: {error}"));
+            return AnalyzedFile {
+                outcome: FileOutcome::diagnostic(path, format!("failed to read file: {error}")),
+                cache_hit: false,
+                pending_cache: None,
+            };
         }
     };
 
+    let content_hash = cache.map(|_| crate::cache::content_hash(&bytes));
+    if let (Some(cache), Some(hash)) = (cache, content_hash.as_deref()) {
+        if let Some(outcome) = cache.lookup(path, hash, source_file.language, options.context_aware)
+        {
+            return AnalyzedFile {
+                outcome,
+                cache_hit: true,
+                pending_cache: None,
+            };
+        }
+    }
+
     if is_utf16(&bytes) {
-        return FileOutcome::diagnostic(
-            path,
-            "UTF-16 source files are not supported; convert the file to UTF-8".to_string(),
-        );
+        return AnalyzedFile {
+            outcome: FileOutcome::diagnostic(
+                path,
+                "UTF-16 source files are not supported; convert the file to UTF-8".to_string(),
+            ),
+            cache_hit: false,
+            pending_cache: None,
+        };
     }
 
     let bytes_scanned = bytes.len() as u64;
@@ -881,20 +967,28 @@ fn analyze_file(
     let language = resolve_language(source_file.language, path, source);
     let analysis = analyze_source(path, language, source, options, parser);
 
-    FileOutcome {
-        file: Some(FileReport {
+    AnalyzedFile {
+        outcome: FileOutcome {
+            file: Some(FileReport {
+                path: path.clone(),
+                language,
+                bytes: bytes_scanned,
+                findings: analysis.findings.len(),
+                has_parse_errors: analysis.has_parse_errors,
+            }),
+            findings: analysis.findings,
+            diagnostics: analysis.diagnostics,
+            suppressed_inline: analysis.suppressed_inline,
+            suppressed_context: analysis.suppressed_context,
+            suppressed_context_findings: analysis.suppressed_context_findings,
+            bytes_scanned,
+        },
+        cache_hit: false,
+        pending_cache: content_hash.map(|content_hash| PendingCache {
             path: path.clone(),
-            language,
-            bytes: bytes_scanned,
-            findings: analysis.findings.len(),
-            has_parse_errors: analysis.has_parse_errors,
+            content_hash,
+            source_language: source_file.language,
         }),
-        findings: analysis.findings,
-        diagnostics: analysis.diagnostics,
-        suppressed_inline: analysis.suppressed_inline,
-        suppressed_context: analysis.suppressed_context,
-        suppressed_context_findings: analysis.suppressed_context_findings,
-        bytes_scanned,
     }
 }
 
@@ -984,9 +1078,11 @@ fn analyze_source(
 
                 if let Some(reason) = reason {
                     suppressed_context += 1;
-                    if options.keep_suppressed_context {
-                        suppressed_context_findings.push(ContextSuppression { finding, reason });
-                    }
+                    // Kept for the cache even when the report does not show it.
+                    suppressed_context_findings.push(ContextSuppression {
+                        finding,
+                        reason: reason.to_string(),
+                    });
                 } else {
                     if !has_parse_errors {
                         finding.auto_fix = suggest_auto_fix(node, source, &finding, &context);

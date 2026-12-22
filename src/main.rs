@@ -7,6 +7,7 @@
 
 mod analyzer;
 mod baseline;
+mod cache;
 mod config;
 mod fixer;
 mod gitdiff;
@@ -305,6 +306,14 @@ struct ScanArgs {
     #[arg(long, value_name = "N", help_heading = "Performance options")]
     jobs: Option<usize>,
 
+    /// Cache per-file analysis results between scans.
+    #[arg(long, help_heading = "Performance options")]
+    cache: bool,
+
+    /// Store the analysis cache in DIR (implies --cache).
+    #[arg(long, value_name = "DIR", help_heading = "Performance options")]
+    cache_dir: Option<PathBuf>,
+
     /// Suppress progress messages on stderr.
     #[arg(long, help_heading = "Report options")]
     quiet: bool,
@@ -439,8 +448,11 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
         .or_else(|| config.fail_on.as_deref().and_then(FailOn::parse))
         .unwrap_or(FailOn::High);
 
+    let cache_enabled = args.cache || args.cache_dir.is_some();
+    let mut cache = cache_enabled.then(|| cache::Cache::load(&resolve_cache_dir(&args)));
+
     let scan_options = args.discovery.to_scan_options(args.path.clone());
-    let mut pass = execute_pass(&args, &config, &scan_options, true)?;
+    let mut pass = execute_pass(&args, &config, &scan_options, true, cache.as_mut())?;
 
     if args.fix {
         let outcome = fixer::apply(&pass.report.findings, min_severity, args.dry_run)?;
@@ -449,7 +461,7 @@ fn run_scan(args: ScanArgs, color_mode: ColorMode) -> Result<i32> {
             if !args.quiet {
                 eprintln!("{}", "Re-scanning after fixes...".cyan().bold());
             }
-            pass = execute_pass(&args, &config, &scan_options, false)?;
+            pass = execute_pass(&args, &config, &scan_options, false, cache.as_mut())?;
         }
     }
 
@@ -583,6 +595,7 @@ fn execute_pass(
     config: &config::Config,
     scan_options: &scanner::ScanOptions,
     announce_parsing: bool,
+    mut cache: Option<&mut cache::Cache>,
 ) -> Result<PassResult> {
     let scan_result = scanner::scan(scan_options)?;
     if announce_parsing && !args.quiet {
@@ -592,14 +605,33 @@ fn execute_pass(
         );
     }
 
-    let mut report = analyzer::analyze(
+    let cache_enabled = cache.is_some();
+    let analysis = analyzer::analyze_with_cache(
         scan_result,
         analyzer::AnalyzeOptions {
             context_aware: config.context_aware,
             keep_suppressed_context: args.show_suppressed_context,
             jobs: args.jobs.unwrap_or(0),
         },
+        cache.as_deref_mut(),
     )?;
+    if cache_enabled && !args.quiet {
+        eprintln!(
+            "{} {} hit(s), {} miss(es)",
+            "Cache:".cyan().bold(),
+            analysis.cache_hits,
+            analysis.cache_misses
+        );
+    }
+    if let Some(cache) = cache.as_deref() {
+        if let Err(error) = cache.save() {
+            if !args.quiet {
+                eprintln!("{} {error:#}", "Cache warning:".yellow().bold());
+            }
+        }
+    }
+
+    let mut report = analysis.report;
     config.apply(&mut report);
 
     let mut baseline_entries = None;
@@ -751,6 +783,42 @@ fn validate_discovery(discovery: &DiscoveryArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_cache_dir(args: &ScanArgs) -> PathBuf {
+    args.cache_dir.clone().unwrap_or_else(default_cache_dir)
+}
+
+fn default_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(base) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return PathBuf::from(base).join("legacy-polisher").join("cache");
+        }
+        return env::temp_dir().join("legacy-polisher-cache");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("legacy-polisher");
+        }
+        return env::temp_dir().join("legacy-polisher-cache");
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(base) = env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(base).join("legacy-polisher");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home).join(".cache").join("legacy-polisher");
+        }
+        env::temp_dir().join("legacy-polisher-cache")
+    }
 }
 
 fn resolve_color(mode: ColorMode, is_terminal: bool) -> bool {

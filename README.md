@@ -29,6 +29,8 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 - Runs on Linux, macOS, and Windows with the native Rust toolchain.
 - Parallel file analysis (`--jobs N`), so large codebases finish quickly.
+- Optional persistent cache (`--cache`) that reuses unchanged per-file results
+  between scans; `--cache-dir DIR` chooses where the cache lives.
 - Recursive C/C++ source discovery with `walkdir`.
 - Tree-sitter parsing for C and C++.
 - Detection of 48 legacy APIs, including `strcpy`, `strcat`, `sprintf`, `gets`,
@@ -154,6 +156,12 @@ Preview safe automatic fixes, then apply them:
 ```sh
 cargo run -- scan . --fix --dry-run
 cargo run -- scan . --fix
+```
+
+Reuse cached analysis on repeated scans:
+
+```sh
+cargo run -- scan . --cache
 ```
 
 Generate a compatibility shim in `legacy-shim/`:
@@ -380,6 +388,33 @@ Blocks guarded by `#if 0` are never compiled, so findings inside them are
 skipped. For `#if 1` the alternative branches are skipped. Unknown conditions,
 including `#ifdef`, leave every branch in place.
 
+### Cache repeated scans
+
+`--cache` stores per-file analysis results between runs. Entries are keyed by
+absolute path, file content, language, `context_aware`, and the tool and cache
+schema versions. Report options such as configuration, `--min-severity`,
+baselines, `--diff`, and `--fix` are applied after cached results are loaded, so
+one cache can serve different filters.
+
+Use `--cache-dir DIR` to choose the directory; it implies `--cache`. Without
+`--cache-dir`, the cache is stored under the platform cache directory:
+
+- Linux: `$XDG_CACHE_HOME/legacy-polisher` or `~/.cache/legacy-polisher`
+- macOS: `~/Library/Caches/legacy-polisher`
+- Windows: `%LOCALAPPDATA%\legacy-polisher\cache`
+
+```sh
+legacy-polisher scan . --cache
+legacy-polisher scan . --cache-dir .ci/legacy-polisher-cache
+```
+
+When the cache is enabled, stderr reports `Cache: N hit(s), M miss(es)` per pass;
+`--quiet` suppresses this line. Changed files, configuration changes to
+`context_aware`, and tool upgrades are reanalyzed automatically. Missing,
+corrupt, or incompatible cache files are ignored and rebuilt. Cache entries are
+not pruned when files are deleted, so delete the cache directory to reclaim
+space or start fresh.
+
 ### Performance
 
 Files are parsed in parallel by default, with one tree-sitter parser per worker.
@@ -399,6 +434,10 @@ Measured with a release build on a 12-thread development machine:
 Times include source discovery, parsing, analysis, and report generation. They
 vary with core count and how much code lives in each file. Use `--jobs 1` when
 profiling or when a single-threaded run is required.
+
+With `--cache`, a repeat scan of `/usr/include` on the same machine took 0.33 s
+instead of 24.5 s (a 21 MB cache file), and the cached report matched the
+uncached one.
 
 ### GitHub code scanning
 
@@ -496,6 +535,8 @@ legacy-polisher scan [PATH] [OPTIONS]
 | Option | Description |
 | --- | --- |
 | `--jobs N` | Number of worker threads. Defaults to the available parallelism. |
+| `--cache` | Cache per-file analysis results between scans. |
+| `--cache-dir DIR` | Store the analysis cache in `DIR` (implies `--cache`). |
 
 #### Baseline options
 
@@ -579,6 +620,7 @@ and optional shim wrapper.
 | `src/main.rs` | CLI definition, command orchestration, exit codes, and output. |
 | `src/scanner.rs` | Source discovery, extension filtering, and ignore rules. |
 | `src/analyzer.rs` | Tree-sitter parsing, call-site matching, rule database, and report model. |
+| `src/cache.rs` | Persistent per-file analysis cache with content-based validation. |
 | `src/fixer.rs` | Safe in-place fix planning, previews, and file writes. |
 | `src/config.rs` | `.legacy-polisher.toml` parsing and rule/path configuration. |
 | `src/baseline.rs` | Baseline fingerprints and suppression of accepted findings. |
@@ -682,6 +724,10 @@ check their widths.
   only the five mechanical rules above; other findings remain review prompts,
   and it never adds includes or rewrites pointers, unknown or macro sizes,
   member calls, used return values (except `getwd`), or files with parse errors.
+- The persistent cache is opt-in. Cache files are ignored when the tool version,
+  cache schema, file content, language, or `context_aware` setting changes.
+  Entries for deleted files are not removed automatically; clear the cache
+  directory to reclaim space.
 
 ## Development
 
