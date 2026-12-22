@@ -176,7 +176,8 @@ impl Cache {
 }
 
 fn path_key(path: &Path) -> String {
-    std::path::absolute(path)
+    fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .into_owned()
