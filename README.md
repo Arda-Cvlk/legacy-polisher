@@ -8,8 +8,17 @@ each finding, suggests modern replacements, and can generate a small checked
 compatibility shim for old software running on modern systems.
 
 The tool is intentionally conservative: by default it reports risky call sites
-for review. Optional `--fix` rewrites only calls it can prove safe and bounded;
-everything else stays a finding.
+for review. Optional `--fix` rewrites only calls whose destination it can
+resolve as a fixed-size array and whose replacement is mechanical; everything
+else stays a finding.
+
+> **Accuracy note:** Legacy Polisher is a syntax-based tool, not a C/C++
+> compiler or semantic analyzer. It does not preprocess includes or expand
+> macros, resolve overloads or argument-dependent lookup (ADL), instantiate
+> templates, build a cross-file symbol table, or perform full data-flow/alias
+> analysis. Findings can therefore be both false positives and false negatives.
+> Read [Limitations and known issues](#limitations-and-known-issues) before
+> relying on the output.
 
 ## Status
 
@@ -17,7 +26,9 @@ Early development (alpha). The CLI works and is tested on Linux, macOS, and
 Windows, but the rule set, configuration keys, and output formats may change
 before 1.0. Treat findings as review prompts, not as proof of a vulnerability,
 and do not use the tool as a replacement for a compiler, sanitizers, or a full
-security audit.
+security audit. In particular, tree-sitter provides a syntax tree, not the
+semantic information needed to decide whether a same-named C++ function is
+really the legacy C API.
 
 The tool has no telemetry and makes no network requests. Source code never leaves
 your machine.
@@ -47,11 +58,14 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
   fixed-size array. `--fix --dry-run` previews the edits without writing.
 - Triage views: `--stats`, `--group-by`, and `--explain` for deciding what to
   fix first, plus baseline owner, reason, and expiry metadata.
-- Context-aware analysis that suppresses findings it can prove safe, such as a
-  `strcpy` from a string literal that fits a local array or a struct member
-  array defined in the same file, without hiding anything uncertain.
+- Syntax-based context-aware suppression for a few locally provable cases,
+  such as a `strcpy` from a string literal that fits a local array or a
+  same-file struct member array. It is conservative within those local rules,
+  but it is not semantic analysis; see
+  [Limitations and known issues](#limitations-and-known-issues).
   `--show-suppressed-context` lists what was suppressed.
-- `#if 0` branches are skipped, so dead code no longer produces findings.
+- Literal `#if 0` branches are skipped, so dead code does not produce findings.
+  Preprocessor handling is intentionally minimal; see the limitations below.
 - Optional `.legacy-polisher.toml` configuration for rule severity, disabled
   rules, and path excludes.
 - Optional generated shim with checked wrappers and portable compatibility
@@ -300,8 +314,8 @@ pull request did not touch.
 
 ### Apply safe automatic fixes
 
-`--fix` rewrites a small set of calls only when the analyzer can prove the
-destination is a fixed-size character array and the replacement is mechanical:
+`--fix` rewrites a small set of calls only when the analyzer resolves the
+destination to a fixed-size character array and the replacement is mechanical:
 
 | Rule | Rewrite |
 | --- | --- |
@@ -352,7 +366,8 @@ SARIF output describe the remaining findings after the fixes.
 
 Not every `strcpy` is a vulnerability. Context-aware analysis looks at the
 declaration of the destination in the same function (or at file scope) and
-suppresses a finding only when safety is provable from the call site:
+suppresses a finding only when its local, syntax-level check can establish
+safety at the call site:
 
 - `strcpy(dst, "literal")` where the literal, including its terminator, fits the
   declared destination array.
@@ -371,10 +386,12 @@ Pointer destinations, member arrays whose type is defined in another file, field
 sized by a macro, variable-length arrays, unknown sizes, and anything the parser
 cannot resolve keep the finding. Nested chains such as `a.b.c` and casts are not
 resolved either. A nearer declaration of the same name, including a pointer or a
-function parameter, also keeps it, so a shadowed array can never make an unsafe
-call look safe. The analysis is local on purpose: it never assumes facts that are
-not visible in the file. Because a suppression can hide a real defect, it is
-never silent:
+function parameter, also keeps it, so a shadowed array does not justify
+suppression. The analysis is local on purpose: it only uses syntax visible in
+the current file and does not preprocess macros or resolve symbols from other
+files. It can still be wrong around edge cases not modeled by its local rules;
+see [Limitations and known issues](#limitations-and-known-issues). Because a
+suppression can hide a real defect, it is never silent:
 
 ```sh
 legacy-polisher scan . --show-suppressed-context
@@ -384,9 +401,11 @@ This prints each suppressed finding to stderr with a one-line reason. The count
 is also reported in the summary as `context N`. Set `context_aware = false` in
 `.legacy-polisher.toml` to disable the whole pass.
 
-Blocks guarded by `#if 0` are never compiled, so findings inside them are
-skipped. For `#if 1` the alternative branches are skipped. Unknown conditions,
-including `#ifdef`, leave every branch in place.
+Literal `#if 0` blocks are skipped because they are not compiled. For literal
+`#if 1` the alternative branches are skipped. Unknown conditions, including
+`#ifdef`, leave every branch in place. This is a small syntactic special case,
+not a complete preprocessor implementation; see
+[Limitations and known issues](#limitations-and-known-issues).
 
 ### Cache repeated scans
 
@@ -684,8 +703,10 @@ The rule database lives in `src/analyzer.rs`. Each rule contains:
 - A suggested replacement.
 - An optional shim wrapper.
 
-The analyzer normalizes qualified callees, so `std::strcpy`, `obj->strcpy`, and
-`strcpy` all match the same rule. Windows ANSI and wide variants such as
+The analyzer normalizes qualified callees by their final identifier, so
+`std::strcpy`, `obj->strcpy`, and `strcpy` all match the same rule. This is a
+name-based heuristic, not C++ name lookup: it does not know which overload or
+namespace the compiler would select. Windows ANSI and wide variants such as
 `lstrcpyA` and `lstrcpyW` map to one base rule (`lstrcpy`).
 
 Context-aware suppression resolves `p->field`, `obj.field`, and `this->field`
@@ -697,10 +718,67 @@ Variadic scanf functions (`vscanf`, `vfscanf`, `vsscanf`) are reported at the
 call site, but their destinations live in a `va_list`, so the analyzer cannot
 check their widths.
 
-## Limitations
+## Limitations and known issues
 
-- The analyzer performs syntax-level matching, not full data-flow analysis.
-  A reported `memcpy` may be safe in context; the finding is a review prompt.
+Legacy Polisher is a review aid, not a sound static analyzer. This release
+documents its accuracy limits explicitly so that a low finding count is not
+mistaken for a clean bill of health.
+
+### Tree-sitter is a parser, not a semantic analyzer
+
+The analyzer walks tree-sitter syntax trees and matches call spellings. It does
+not run the C/C++ preprocessor, invoke a compiler front end, build a symbol
+table, or type-check expressions. Consequently it cannot reliably answer
+questions that require compiler semantics:
+
+- whether an identifier refers to the intended function, variable, field, or
+  type after name lookup;
+- which C++ overload a call selects;
+- which namespace an unqualified call reaches through argument-dependent lookup
+  (ADL);
+- what a template instantiation or `auto`/deduced type resolves to;
+- what a macro expands to, or whether a `#if` branch is active;
+- values flowing through variables, pointer aliasing, casts, or library calls.
+
+### C++ overloads and ADL can cause both kinds of errors
+
+Rule matching is based on the final callee name. That means a user-defined
+overload or a function found through ADL whose name happens to be `strcpy`,
+`sprintf`, `memcpy`, or another rule name can be reported even if it is not the
+legacy C API. Conversely, a real unsafe call reached through a wrapper, alias,
+function pointer, template, or different spelling can be missed. Qualified
+forms such as `std::strcpy` are matched as the same rule without checking that
+the declaration really is the C library function. Treat findings and
+suppressions in C++ code with extra care.
+
+### Macros and preprocessing are not handled
+
+Source files are parsed as written; includes are not expanded and macros are
+not interpreted. This has several consequences:
+
+- Calls generated by function-like macros, macro aliases, or conditional
+  compilation may be missed.
+- A project macro named `strcpy` or `sprintf` can be flagged as the C API, or
+  can hide the real call from the analyzer.
+- Array sizes, format strings, types, and field definitions supplied by macros
+  remain unknown, so the analyzer declines to prove those calls safe.
+- Only literal `#if 0` and `#if 1` are special-cased. Unknown `#if`/`#ifdef`
+  conditions are all scanned, which can report dead branches or duplicates.
+- Header-defined types are not followed across files, so member suppression
+  only sees definitions in the current file.
+
+Because tree-sitter produces only a syntax tree, these limitations are inherent
+to the current architecture rather than bugs that can be fixed by adding a few
+more patterns. A compiler-grade or include-aware semantic front end would be a
+different design.
+
+### Other known limitations
+
+- The analyzer performs syntax-level matching, not control-flow or data-flow
+  analysis. A reported `memcpy` may be safe in context; the finding is a review
+  prompt.
+- Rule coverage is a fixed list of 48 legacy APIs. Calls through wrappers,
+  custom allocators, inline helpers, or APIs outside the list are not reported.
 - `.h` files are parsed as C by default. A lightweight content heuristic switches
   to the C++ grammar when it sees common C++ constructs such as `class`,
   `namespace`, or `std::`.
@@ -713,6 +791,11 @@ check their widths.
 - Member suppression resolves one level of `p->field` or `obj.field`. Nested
   chains such as `a.b.c`, casts, and C++ implicit member access (a plain `buf`
   inside a method) keep the finding.
+- Context-aware suppression is conservative within its local rules, but it is
+  not a formal guarantee of safety. `--show-suppressed-context` exists so
+  suppressions can be audited, and `context_aware = false` disables them.
+- Parse errors leave the tree incomplete and can hide call sites; a diagnostic is
+  emitted and automatic fixes are disabled for that file, but the scan continues.
 - The compatibility helpers recreate POSIX-style APIs such as `strlcpy`,
   `asprintf`, and `getline` on platforms where they are missing. The generated
   code itself is portable C11.
@@ -724,10 +807,15 @@ check their widths.
   only the five mechanical rules above; other findings remain review prompts,
   and it never adds includes or rewrites pointers, unknown or macro sizes,
   member calls, used return values (except `getwd`), or files with parse errors.
+  A rewrite can still change behavior at runtime by truncating instead of
+  overflowing, so review the resulting code and handle returned errors.
 - The persistent cache is opt-in. Cache files are ignored when the tool version,
   cache schema, file content, language, or `context_aware` setting changes.
   Entries for deleted files are not removed automatically; clear the cache
   directory to reclaim space.
+- Generated shims do not rewrite call sites automatically. Replacing a call
+  with a checked wrapper changes return types and semantics (for example,
+  `lp_strcpy` returns an `int` error code instead of `char *`).
 
 ## Development
 
